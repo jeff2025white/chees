@@ -86,6 +86,8 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--hard-dir", type=Path, default=ROOT / "datasets" / "pieces_hard")
     ap.add_argument("--hard-repeat", type=int, default=8)
+    ap.add_argument("--resume", action="store_true",
+                    help="从已有 piece_cls.pt 接着训练，避免整网重训把炮认成车")
     args = ap.parse_args()
 
     try:
@@ -143,6 +145,10 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model().to(device)
+    if args.resume and args.out.is_file():
+        prev = torch.load(args.out, map_location="cpu")
+        model.load_state_dict(prev["state_dict"])
+        print(f"resume {args.out}  prev_val={prev.get('val_acc')}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     # 车/马易混：抬高 R 权重；炮次之
     class_w = torch.ones(len(CLASSES), dtype=torch.float32)

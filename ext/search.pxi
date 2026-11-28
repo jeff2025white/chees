@@ -47,9 +47,11 @@ cdef int TT_SCORE[1048576]
 cdef int TT_FLAG[1048576]
 cdef int TT_FROM[1048576]
 cdef int TT_TO[1048576]
+cdef int TT_AGE[1048576]
 
 
 cdef int SEARCH_GEN = 0
+cdef int TT_EPOCH = 0
 cdef long TT_SPIN[1024]
 cdef int ROOT_THREADS_CAP = 12
 
@@ -114,6 +116,20 @@ cdef inline void tt_clear():
     cdef int i
     for i in range(TT_SIZE):
         TT_DEPTH[i] = -1
+        TT_AGE[i] = 0
+
+
+cdef void tt_new_search():
+    """新的一次根搜索。上一局面的置换表分数不再沿用。
+
+    长将分依赖这条着法栈。把「将军值得高分」带到下一张截图，
+    搜索会在将帅来回的局面上继续将军。
+    """
+    global TT_EPOCH
+    TT_EPOCH += 1
+    if TT_EPOCH >= 0x7FFFFF:
+        tt_clear()
+        TT_EPOCH = 1
 
 
 cdef inline bint tt_probe(unsigned long long key, int* depth, int* score, int* flag,
@@ -122,7 +138,7 @@ cdef inline bint tt_probe(unsigned long long key, int* depth, int* score, int* f
     cdef int lane = i & 1023
     cdef bint hit = False
     tt_acquire(&TT_SPIN[lane])
-    if TT_KEY[i] == key and TT_DEPTH[i] >= 0:
+    if TT_AGE[i] == TT_EPOCH and TT_KEY[i] == key and TT_DEPTH[i] >= 0:
         depth[0] = TT_DEPTH[i]
         score[0] = TT_SCORE[i]
         flag[0] = TT_FLAG[i]
@@ -189,13 +205,14 @@ cdef inline void tt_store(unsigned long long key, int depth, int score, int flag
     cdef int i = <int>(key & TT_MASK)
     cdef int lane = i & 1023
     tt_acquire(&TT_SPIN[lane])
-    if not (TT_KEY[i] == key and TT_DEPTH[i] > depth):
+    if not (TT_AGE[i] == TT_EPOCH and TT_KEY[i] == key and TT_DEPTH[i] > depth):
         TT_KEY[i] = key
         TT_DEPTH[i] = depth
         TT_SCORE[i] = score
         TT_FLAG[i] = flag
         TT_FROM[i] = frm
         TT_TO[i] = to
+        TT_AGE[i] = TT_EPOCH
     tt_release(&TT_SPIN[lane])
 
 

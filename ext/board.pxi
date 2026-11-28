@@ -173,7 +173,8 @@ cdef inline bint board_is_repetition(CBoard* b) noexcept nogil:
 
 
 cdef inline void board_clone(CBoard* dst, CBoard* src) noexcept nogil:
-    cdef int sq
+    """复制棋盘，连同着法栈。长将要看这条路上谁在将军，不能只留当前哈希。"""
+    cdef int sq, i
     for sq in range(SQUARES):
         dst.cells[sq] = src.cells[sq]
     dst.turn = src.turn
@@ -181,6 +182,9 @@ cdef inline void board_clone(CBoard* dst, CBoard* src) noexcept nogil:
     dst.kings[1] = src.kings[1]
     dst.piece_count = src.piece_count
     dst.base_score = src.base_score
-    dst.undo_len = 0
-    dst.hash_stack[0] = board_hash(src)
-    dst.hash_len = 1
+    dst.undo_len = src.undo_len
+    dst.hash_len = src.hash_len
+    for i in range(src.hash_len):
+        dst.hash_stack[i] = src.hash_stack[i]
+    for i in range(src.undo_len):
+        dst.undo_stack[i] = src.undo_stack[i]

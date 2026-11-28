@@ -73,6 +73,7 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
     cdef tuple best_move_t
 
     _ensure_init()
+    tt_new_search()
     if len(cells) != 90:
         raise ValueError("cells must have length 90")
     for i in range(90):

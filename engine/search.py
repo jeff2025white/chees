@@ -90,6 +90,8 @@ _TT_DEPTH = [-1] * TT_SIZE
 _TT_SCORE = [0] * TT_SIZE
 _TT_FLAG = [0] * TT_SIZE
 _TT_MOVE = [None] * TT_SIZE
+_TT_AGE = [0] * TT_SIZE
+_TT_EPOCH = 0
 
 try:
     from engine._xiangqi import bump_search_gen as _bump_search_gen
@@ -188,11 +190,20 @@ class Searcher:
         self.max_depth = max_depth
         self.deadline = self.start + time_limit
         self.nodes = 0
+        global _TT_EPOCH
+        _TT_EPOCH += 1
+        if _TT_EPOCH >= 0x7FFFFF:
+            for i in range(TT_SIZE):
+                _TT_DEPTH[i] = -1
+                _TT_AGE[i] = 0
+            _TT_EPOCH = 1
+        self.tt_epoch = _TT_EPOCH
         self.tt_key = _TT_KEY
         self.tt_depth = _TT_DEPTH
         self.tt_score = _TT_SCORE
         self.tt_flag = _TT_FLAG
         self.tt_move = _TT_MOVE
+        self.tt_age = _TT_AGE
         self.killers = [[None, None] for _ in range(MAX_PLY)]
         self.history = {}
         self.root_tt_move = None
@@ -212,20 +223,23 @@ class Searcher:
 
     def _tt_probe(self, key):
         i = key & TT_MASK
-        if self.tt_key[i] == key and self.tt_depth[i] >= 0:
+        if (self.tt_age[i] == self.tt_epoch
+                and self.tt_key[i] == key and self.tt_depth[i] >= 0):
             return (self.tt_depth[i], self.tt_score[i],
                     self.tt_flag[i], self.tt_move[i])
         return None
 
     def _tt_store(self, key, depth, score, flag, move):
         i = key & TT_MASK
-        if self.tt_key[i] == key and self.tt_depth[i] > depth:
+        if (self.tt_age[i] == self.tt_epoch
+                and self.tt_key[i] == key and self.tt_depth[i] > depth):
             return
         self.tt_key[i] = key
         self.tt_depth[i] = depth
         self.tt_score[i] = score
         self.tt_flag[i] = flag
         self.tt_move[i] = move
+        self.tt_age[i] = self.tt_epoch
 
     def _order_moves(self, moves, ply: int, tt_move=None):
         """按 TT 着法、吃子价值（MVV-LVA+SEE）、杀手着法、历史启发排序。"""

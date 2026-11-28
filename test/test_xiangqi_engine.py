@@ -480,6 +480,8 @@ def _push(board, move):
 
 # 车在底线一侧来回将军，对方将只有一格可挪。红方再将军就会走回原局面。
 PERP_FEN = "4ka3/9/9/9/9/9/3R5/9/9/5K3 w - - 0 1"
+# 截图 images/auto/auto_20261128_221339.png：黑车在三路，退一将军后帅只有一步。
+ROOK3_FEN = "2bakab2/8n/9/p3CP2p/2N6/8P/P1P1P4/4K4/2r6/2BA1A1c1 b - - 0 1"
 
 
 class TestPerpetualCheck(unittest.TestCase):
@@ -531,6 +533,33 @@ class TestPerpetualCheck(unittest.TestCase):
                 self.assertNotEqual(mv, recheck)
                 replay.apply(mv)
                 self.assertFalse(replay.is_repetition(), f"推演走回长将循环: {found.pv}")
+
+    def test_file3_rook_does_not_recheck_after_prior_search(self):
+        """上一手已经将军后，新的搜索不能再把车3送回去继续将军。
+
+        置换表若留下「这步将军值很多分」，下一张图会沿着将帅来回一直将军。
+        """
+        start = Board.from_fen(ROOK3_FEN)
+        for engine in (
+            lambda b: search_python(b, time_limit=20.0, max_depth=9, top_n=0, fill_pv=False),
+            lambda b: search(b, time_limit=8.0, max_depth=9, top_n=0, fill_pv=False),
+        ):
+            engine(start)
+            board = start.clone()
+            check = _named(board, "车3退1")
+            board.apply(check)
+            king = _named(board, "帅五退一")
+            board.apply(king)
+            found = engine(board)
+            name = chinese_notation(board, found.best_move)
+            self.assertNotEqual(name, "车3进1", name)
+
+
+def _named(board, name):
+    for mv in generate_legal(board):
+        if chinese_notation(board, mv) == name:
+            return mv
+    raise AssertionError(name)
 
 
 if __name__ == "__main__":
