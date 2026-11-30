@@ -5,7 +5,7 @@ import unittest
 
 from engine.board import Board
 from engine.book import iccs_to_move
-from engine.constants import BLACK, CHARIOT, PIECE_VALUE, RED, START_FEN
+from engine.constants import BLACK, CHARIOT, HORSE, PIECE_VALUE, RED, START_FEN
 from engine.evaluate import evaluate, evaluate_handcrafted, threat_delta
 from engine.value_net import (
     HIDDEN,
@@ -74,7 +74,7 @@ class TestValueNet(unittest.TestCase):
         install(embed, out_w, bias)
         board = Board.from_fen(START_FEN)
         self.assertEqual(
-            evaluate(board) - threat_delta(board),
+            evaluate(board),
             score_from_parts(embed, out_w, bias, board.cells, RED),
         )
         board.apply(iccs_to_move("h3e3"))
@@ -114,20 +114,22 @@ class TestValueNet(unittest.TestCase):
             board.apply(iccs_to_move(iccs))
         mat = material_cp(board.cells)
         score = evaluate(board)
-        net = score - threat_delta(board)
         self.assertLess(mat, -400)
-        self.assertEqual(net, anchor_net(net, mat))
+        self.assertEqual(score, anchor_net(score, mat))
         self.assertLess(score, 0)
-        self.assertGreaterEqual(net, mat)
-        self.assertLessEqual(net, mat + NET_POS_CAP)
+        self.assertGreaterEqual(score, mat)
+        self.assertLessEqual(score, mat + NET_POS_CAP)
         from engine._xiangqi import eval_line
         native = eval_line(Board.from_fen(fen).cells, RED, [
             iccs_to_move(iccs) for iccs in ("a1b1", "g9g7", "b1b8")
         ])
         self.assertEqual(native, score)
 
-    def test_hanging_rook_on_cannon_file_costs_a_rook(self):
-        """对方能吃且吃不回来的三路车，按一车计入叶子分。"""
+    def test_hanging_piece_is_quiet_until_search(self):
+        """静态分不含无根子。吃完还有回击的车不计整车；没人看的马仍会被吃掉。"""
+        from engine.notation import move_to_iccs
+        from engine.search import search
+
         load_file()
         fen = (
             "r1bakabr1/6c2/1cn3n2/p3p1R1p/2p3p2/9/"
@@ -136,10 +138,19 @@ class TestValueNet(unittest.TestCase):
         board = Board.from_fen(fen)
         board.apply(iccs_to_move("a1b1"))
         self.assertEqual(threat_delta(board), -PIECE_VALUE[CHARIOT])
-        self.assertLess(evaluate(board), -800)
+        self.assertGreater(evaluate(board), -800)
         from engine._xiangqi import eval_line
         native = eval_line(Board.from_fen(fen).cells, RED, [iccs_to_move("a1b1")])
         self.assertEqual(native, evaluate(board))
+        countered = search(board, time_limit=2.0, max_depth=3, top_n=0, fill_pv=False)
+        self.assertLess(countered.score, 800)
+
+        clean = Board.from_fen("3k5/r8/9/9/9/N8/9/9/9/4K4 b - - 0 1")
+        self.assertEqual(threat_delta(clean), -PIECE_VALUE[HORSE])
+        self.assertGreater(evaluate(clean), -1000)
+        taken = search(clean, time_limit=1.0, max_depth=2, top_n=0, fill_pv=False)
+        self.assertEqual(move_to_iccs(taken.best_move), "a9a5")
+        self.assertGreater(taken.score, 800)
 
 
 if __name__ == "__main__":

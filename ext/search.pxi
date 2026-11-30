@@ -130,6 +130,23 @@ cdef inline bint is_perp_score(int score) noexcept nogil:
     return mag >= PERP_CHECK - PERP_SLACK and mag <= PERP_CHECK
 
 
+cdef inline int tt_adjust_store(int score, int ply) noexcept nogil:
+    """杀棋分按 ply 换算后再写入置换表，换路径取出时步数才对。"""
+    if score > MATE_SCORE - 1000:
+        return score + ply
+    if score < -(MATE_SCORE - 1000):
+        return score - ply
+    return score
+
+
+cdef inline int tt_adjust_probe(int score, int ply) noexcept nogil:
+    if score > MATE_SCORE - 1000:
+        return score - ply
+    if score < -(MATE_SCORE - 1000):
+        return score + ply
+    return score
+
+
 cdef int cycle_score(CBoard* b, int ply) noexcept nogil:
     """最近一圈只有一方步步将军时，从行棋方视角给出大负分；否则 0。"""
     cdef unsigned long long h = board_hash(b)
@@ -217,7 +234,8 @@ cdef void order_moves(Searcher* s, int* frms, int* tos, int n, int ply,
 
 
 cdef int quiesce(Searcher* s, int alpha, int beta, int ply, int qdepth) noexcept nogil:
-    cdef int stand, checked, qcap, n, i, victim, score
+    cdef int stand, checked, qcap, n, i, w, victim, score
+    cdef bint is_cap, gives
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
     s.nodes += 1
     time_check(s)
@@ -243,7 +261,24 @@ cdef int quiesce(Searcher* s, int alpha, int beta, int ply, int qdepth) noexcept
             return stand
         if stand > alpha:
             alpha = stand
-        n = generate_captures(&s.board, s.board.turn, True, False, frms, tos)
+        if qdepth == 0:
+            # 第一层除吃子外再搜将军，后面的静搜仍只搜吃子
+            n = generate_legal(&s.board, s.board.turn, True, False, frms, tos)
+            w = 0
+            for i in range(n):
+                is_cap = s.board.cells[tos[i]] != EMPTY
+                if not is_cap:
+                    board_apply(&s.board, frms[i], tos[i])
+                    gives = in_check(&s.board, s.board.turn)
+                    board_undo(&s.board)
+                    if not gives:
+                        continue
+                frms[w] = frms[i]
+                tos[w] = tos[i]
+                w += 1
+            n = w
+        else:
+            n = generate_captures(&s.board, s.board.turn, True, False, frms, tos)
     else:
         n = generate_legal(&s.board, s.board.turn, True, True, frms, tos)
         if n == 0:
@@ -272,8 +307,8 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     cdef unsigned long long key
     cdef bint checked
     cdef int R, alpha_orig, n, i, is_capture, reduction, score, best, best_frm, best_to, flag
-    cdef int stand, quiet_n, lmp_limit
-    cdef bint futile, is_tt, gives_check
+    cdef int stand, quiet_n, lmp_limit, stored
+    cdef bint futile, is_tt, gives_check, pv_node
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
 
     s.nodes += 1
@@ -292,6 +327,7 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     tt_frm = -1
     tt_to = -1
     if tt_probe(key, &key_depth, &key_score, &key_flag, &tt_frm, &tt_to):
+        key_score = tt_adjust_probe(key_score, ply)
         if key_depth >= depth:
             if key_flag == TT_EXACT:
                 return key_score
@@ -340,6 +376,8 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     best_frm = -1
     best_to = -1
     quiet_n = 0
+    # 进入时窗口宽于 1 分就是主变节点。LMP / 减层只发生在窄窗口上。
+    pv_node = beta > alpha + 1
     if depth == 1:
         lmp_limit = 8
     elif depth == 2:
@@ -351,7 +389,7 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     for i in range(n):
         is_capture = 1 if s.board.cells[tos[i]] else 0
         is_tt = tt_frm >= 0 and frms[i] == tt_frm and tos[i] == tt_to
-        if ply > 0 and not checked and not is_capture and not is_tt:
+        if ply > 0 and not pv_node and not checked and not is_capture and not is_tt:
             quiet_n += 1
             if futile or (depth <= 3 and quiet_n > lmp_limit):
                 board_apply(&s.board, frms[i], tos[i])
@@ -360,19 +398,21 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
                 if not gives_check:
                     continue
         reduction = 0
-        if (depth >= 3 and i >= 4 and not is_capture and not checked
-                and not (frms[i] == tt_frm and tos[i] == tt_to)):
-            reduction = 1 if i < 8 else 2
+        if (not pv_node and depth >= 3 and i >= 4 and not is_capture and not checked
+                and not is_tt):
+            # 深度未到 6 最多减 1 层；更深时排在后面的安静着才减 2 层
+            reduction = 2 if depth >= 6 and i >= 8 else 1
             if reduction > depth - 1:
                 reduction = depth - 1
 
         board_apply(&s.board, frms[i], tos[i])
-        if reduction:
-            score = -negamax(s, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, True)
-            if score > alpha and not s.aborted:
-                score = -negamax(s, depth - 1, -beta, -alpha, ply + 1, True)
+        if i == 0:
+            score = -negamax(s, depth - 1 - reduction, -beta, -alpha, ply + 1, True)
         else:
-            score = -negamax(s, depth - 1, -beta, -alpha, ply + 1, True)
+            # 第一着之后先用窄窗口；减层或窄窗口没分出胜负再按原深度重搜
+            score = -negamax(s, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, True)
+            if score > alpha and not s.aborted and (reduction or score < beta):
+                score = -negamax(s, depth - 1, -beta, -alpha, ply + 1, True)
         board_undo(&s.board)
         if s.aborted:
             return 0
@@ -400,7 +440,8 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     else:
         flag = TT_EXACT
     if not is_perp_score(best):
-        tt_store(key, depth, best, flag, best_frm, best_to)
+        stored = tt_adjust_store(best, ply)
+        tt_store(key, depth, stored, flag, best_frm, best_to)
     return best
 
 
@@ -425,7 +466,12 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
     for i in range(n):
         prev_alpha = alpha
         board_apply(&s.board, frms[i], tos[i])
-        score = -negamax(s, depth - 1, -beta, -alpha, 1, True)
+        if i == 0:
+            score = -negamax(s, depth - 1, -beta, -alpha, 1, True)
+        else:
+            score = -negamax(s, depth - 1, -alpha - 1, -alpha, 1, True)
+            if score > alpha and score < beta and not s.aborted:
+                score = -negamax(s, depth - 1, -beta, -alpha, 1, True)
         board_undo(&s.board)
         if s.aborted:
             break

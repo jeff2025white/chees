@@ -318,7 +318,7 @@ game_status(board, color) → (status, legal_moves)
 - **红方视角**：`evaluate(board) → int`，正数 = 红方占优，单位厘兵
 - **指定方视角**：`evaluate_for(board, color)`，非红方时取负
 - 搜索中 `turn` 是 BLACK 时把 `stand = -evaluate(board)`
-- **价值网络（默认）**：`engine/models/value_net.bin` 存在时，`evaluate` 用网络分，不再扫盘。原生核为红、黑各放一条 128 维累加器，格子翻到视角方底线在下，两边共用 `engine/value_net.py` 里的权重。走子只改动过的棋子；`SIDE_FEAT` 只加在即将走子的那条累加器上。网络输出先夹在 ±8000。训练标签是人类对局胜负，手写子力只作尺度锚。叶子分 = 不含将帅的子力 + 位置分 + 行棋方一步能兑现的最大吃子收益。位置分 = 网络分 − 子力，再限制在 ±300（`NET_POS_CAP`）。吃子收益按被吃子计算；落点能被吃回时改成被吃子减攻击子。Python `anchor_net` / `threat_delta` 与原生 `evaluate_board` 同一公式。细则见 [phase-strategy.md](phase-strategy.md)。
+- **价值网络（默认）**：`engine/models/value_net.bin` 存在时，`evaluate` 用网络分，不再扫盘。原生核为红、黑各放一条 128 维累加器，格子翻到视角方底线在下，两边共用 `engine/value_net.py` 里的权重。走子只改动过的棋子；`SIDE_FEAT` 只加在即将走子的那条累加器上。网络输出先夹在 ±8000。训练标签是人类对局胜负，手写子力只作尺度锚。叶子分 = 不含将帅的子力 + 位置分。位置分 = 网络分 − 子力，再限制在 ±300（`NET_POS_CAP`）。一步吃子不计入立足分，由静搜展开。`threat_delta` 只供诊断。Python `anchor_net` 与原生 `evaluate_board` 同一公式。细则见 [phase-strategy.md](phase-strategy.md)。
 - **手写回退**：文件缺失或损坏时走 `evaluate_handcrafted`。`Board.base_score` = 子力 + PST；其上单次扫盘补算出子、将帅安全、车炮控线和开局深入。
 
 手写子力 + PST（深入惩罚在扫盘里按 `is_opening()` 另加，不进 `base_score`）：
@@ -422,9 +422,9 @@ negamax(depth, alpha, beta, ply, allow_null=True):
   2) depth <= 0 → quiesce(...)
   3) 定长 TT probe（depth-prefer 存储）
   4) 空着剪枝：未将军、子数≥13 且 depth≥3 时 R=2/3，失败高则截断
-  4b) 正向 futility：根以下、未将军、depth≤2 时，静态分加 300（深度 1）或 550（深度 2）仍不高于 alpha，则跳过安静着；不剪吃子、将军、置换表着法
+  4b) 正向 futility：根以下、未将军、depth≤2 时，静态分加 300（深度 1）或 550（深度 2）仍不高于 alpha，则在窄窗口上跳过安静着；不剪吃子、将军、置换表着法。宽窗口（主变）不做 LMP
   5) generate_legal → _order_moves
-  6) LMR：靠后安静着法先减层，失败高则完整重搜
+  6) 第一着全窗口，其后先窄窗口，没分出胜负再重搜。LMR 只在窄窗口：深度 6 之前最多减 1 层，更深且第 8 着以后减 2 层
   7) 存 TT flag（EXACT / LOWER / UPPER）
 ```
 
@@ -432,10 +432,11 @@ negamax(depth, alpha, beta, ply, allow_null=True):
 
 ### 5.3 静态搜索 quiesce
 
-消除水平线效应。`qdepth` 上限与 `max_depth` 挂钩：正常 ≤ `max_depth+2`，被将军 ≤ `max_depth+4`。
+消除水平线效应。`qdepth` 上限与本轮迭代上限挂钩：正常 ≤ `max_depth+2`，被将军 ≤ `max_depth+4`。
 
-- 未将军：只搜吃子；`stand + PIECE_VALUE[victim] + 200 < alpha` 差值剪枝
+- 未将军：第一层搜吃子和非吃子的将军，其后只搜吃子；吃子用 `stand + PIECE_VALUE[victim] + 200 < alpha` 差值剪枝
 - 被将军：搜全部合法应着（不可只搜吃子）
+- 立足分不含一步吃子，`stand >= beta` 时截断不会把未验证的吃子算进去
 
 ### 5.4 置换表
 

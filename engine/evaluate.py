@@ -375,11 +375,14 @@ def threat_delta(board) -> int:
 
 
 def evaluate(board) -> int:
-    """红方视角的静态分。价值网络可用时用网络，否则用手写评估。"""
+    """红方视角的静态分。价值网络可用时用网络，否则用手写评估。
+
+    不含一步吃子。吃子和第一层将军由静搜展开，避免立足分提前截断。
+    """
     from .value_net import active, score_position
 
     if active():
-        return score_position(board.cells, board.turn) + threat_delta(board)
+        return score_position(board.cells, board.turn)
     return evaluate_handcrafted(board)
 
 

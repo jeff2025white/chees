@@ -59,8 +59,9 @@ cdef int threat_delta(CBoard* b) noexcept nogil:
 cdef int evaluate_board(CBoard* b) noexcept nogil:
     cdef int* cells = b.cells
     cdef int score = b.base_score
+    # 立足分不含一步吃子。吃子交给静搜，避免 stand >= beta 时不再验证。
     if VALUE_READY:
-        return anchor_net(value_score(b.value_red, b.value_black), material_cp(b)) + threat_delta(b)
+        return anchor_net(value_score(b.value_red, b.value_black), material_cp(b))
     cdef bint opening = board_is_opening(b)
     cdef int red_a = 0, red_e = 0, black_a = 0, black_e = 0, devel = 0
     cdef int file_red_ch[9], file_red_ca[9], file_black_ch[9], file_black_ca[9]

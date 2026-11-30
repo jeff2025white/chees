@@ -152,7 +152,7 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
     cdef CBoard root
     cdef Searcher s
     cdef int buf[90]
-    cdef int i, j, depth, bm_frm, bm_to, bm_score, ok
+    cdef int i, j, depth, bm_frm, bm_to, bm_score, ok, id_limit
     cdef int alpha, beta, delta
     cdef int rfrms[MAX_MOVES], rtos[MAX_MOVES], rscores[MAX_MOVES], rexact[MAX_MOVES]
     cdef int rn, best_depth, best_frm, best_to, best_score
@@ -187,8 +187,15 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
     alt_depth = 0
     stop = "done"
     depth_ms = []
+    # 子少时目标层若提前搜完，用剩余时间再加 1 或 2 层。时间不够时下面的预估会停。
+    id_limit = max_depth
+    if root.piece_count <= 12:
+        id_limit = max_depth + 2
+    elif root.piece_count <= 20:
+        id_limit = max_depth + 1
+    s.max_depth = id_limit
 
-    for depth in range(1, max_depth + 1):
+    for depth in range(1, id_limit + 1):
         if last_duration and (now_sec() - s.start) + last_duration * 3.0 > s.time_limit:
             stop = "time"
             break
