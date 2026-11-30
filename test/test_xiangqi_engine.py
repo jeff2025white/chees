@@ -464,6 +464,24 @@ class TestPvAntiOscillation(unittest.TestCase):
         # 将也退回：回到出发局面，应禁止继续循环
         self.assertTrue(move_repeats(board, king_back))
 
+    def test_pv_reply_answers_best_move(self):
+        """主变第 2 手是对方对最优着的应着，第 3 手接着这手走。"""
+        fen = "r1bakab1r/9/1cn3n2/p3p1p1p/2p6/9/P1P1P1PcP/1CN1C1N2/8R/R1BAKAB2 b - - 0 1"
+        board = Board.from_fen(fen)
+        found = search(board, time_limit=3.0, max_depth=4, top_n=0, fill_pv=True)
+        self.assertIsNotNone(found.best_move)
+        self.assertGreaterEqual(len(found.pv), 2)
+        self.assertEqual(tuple(found.pv[0]), tuple(found.best_move))
+        reply_board = board.clone()
+        reply_board.apply(tuple(found.pv[0]))
+        self.assertIn(tuple(found.pv[1]), generate_legal(reply_board))
+        fresh = search(reply_board, time_limit=3.0, max_depth=found.depth - 1,
+                       top_n=0, fill_pv=False)
+        self.assertEqual(tuple(found.pv[1]), tuple(fresh.best_move))
+        if len(found.pv) >= 3:
+            reply_board.apply(tuple(found.pv[1]))
+            self.assertIn(tuple(found.pv[2]), generate_legal(reply_board))
+
     def test_extract_pv_stops_before_repeat(self):
         """主变可以进退，但不得把已经出现过的局面再写进去。"""
         board = Board.from_fen("3k5/9/9/9/9/9/1R7/9/9/4K4 w - - 0 1")

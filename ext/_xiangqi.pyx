@@ -257,6 +257,22 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
         best_frm = bm_frm
         best_to = bm_to
         best_score = bm_score
+        # 只保留这一层完整搜完、且对得上最优着的应着
+        if (s.reply_frm >= 0 and s.reply_root_frm == bm_frm
+                and s.reply_root_to == bm_to):
+            s.pv_reply_root_frm = bm_frm
+            s.pv_reply_root_to = bm_to
+            s.pv_reply_frm = s.reply_frm
+            s.pv_reply_to = s.reply_to
+            s.pv_cont_frm = s.cont_frm
+            s.pv_cont_to = s.cont_to
+        elif s.pv_reply_root_frm != bm_frm or s.pv_reply_root_to != bm_to:
+            s.pv_reply_root_frm = bm_frm
+            s.pv_reply_root_to = bm_to
+            s.pv_reply_frm = -1
+            s.pv_reply_to = -1
+            s.pv_cont_frm = -1
+            s.pv_cont_to = -1
         results_snap = []
         for i in range(rn):
             results_snap.append(((rfrms[i], rtos[i]), rscores[i], bool(rexact[i])))

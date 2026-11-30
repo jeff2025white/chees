@@ -44,6 +44,22 @@ cdef struct Searcher:
     int history[8100]
     int root_tt_frm
     int root_tt_to
+    # 只在根的全窗口搜索里记下对方应着。不参与剪枝和打分。
+    bint capture_pv
+    int capture_root_frm
+    int capture_root_to
+    int reply_root_frm
+    int reply_root_to
+    int reply_frm
+    int reply_to
+    int cont_frm
+    int cont_to
+    int pv_reply_root_frm
+    int pv_reply_root_to
+    int pv_reply_frm
+    int pv_reply_to
+    int pv_cont_frm
+    int pv_cont_to
 
 
 cdef inline double now_sec():
@@ -59,6 +75,21 @@ cdef void searcher_reset(Searcher* s, CBoard* b, int max_depth) noexcept nogil:
     s.aborted = False
     s.root_tt_frm = -1
     s.root_tt_to = -1
+    s.capture_pv = False
+    s.capture_root_frm = -1
+    s.capture_root_to = -1
+    s.reply_root_frm = -1
+    s.reply_root_to = -1
+    s.reply_frm = -1
+    s.reply_to = -1
+    s.cont_frm = -1
+    s.cont_to = -1
+    s.pv_reply_root_frm = -1
+    s.pv_reply_root_to = -1
+    s.pv_reply_frm = -1
+    s.pv_reply_to = -1
+    s.pv_cont_frm = -1
+    s.pv_cont_to = -1
     for i in range(MAX_PLY):
         s.killers_frm[i][0] = -1
         s.killers_to[i][0] = -1
@@ -302,13 +333,35 @@ cdef int quiesce(Searcher* s, int alpha, int beta, int ply, int qdepth) noexcept
     return alpha
 
 
+cdef void note_pv_reply(Searcher* s, int frm, int to, bint full_window) noexcept nogil:
+    """根的全窗口搜索里，对方这一着刚成为最佳时记下它和我方续着。
+
+    此时子节点刚把续着写入置换表，还没被后续着法盖掉。只记着法，不改分数。
+    """
+    cdef int d, sc, flag, cf, ct
+    s.reply_root_frm = s.capture_root_frm
+    s.reply_root_to = s.capture_root_to
+    s.reply_frm = frm
+    s.reply_to = to
+    s.cont_frm = -1
+    s.cont_to = -1
+    if not full_window:
+        return
+    if not tt_probe(board_hash(&s.board), &d, &sc, &flag, &cf, &ct):
+        return
+    if cf < 0:
+        return
+    s.cont_frm = cf
+    s.cont_to = ct
+
+
 cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allow_null) noexcept nogil:
     cdef int key_depth, key_score, key_flag, tt_frm, tt_to
     cdef unsigned long long key
     cdef bint checked
     cdef int R, alpha_orig, n, i, is_capture, reduction, score, best, best_frm, best_to, flag
     cdef int stand, quiet_n, lmp_limit, stored
-    cdef bint futile, is_tt, gives_check, pv_node
+    cdef bint futile, is_tt, gives_check, pv_node, full_window
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
 
     s.nodes += 1
@@ -407,12 +460,18 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
 
         board_apply(&s.board, frms[i], tos[i])
         if i == 0:
+            full_window = True
             score = -negamax(s, depth - 1 - reduction, -beta, -alpha, ply + 1, True)
         else:
             # 第一着之后先用窄窗口；减层或窄窗口没分出胜负再按原深度重搜
+            full_window = False
             score = -negamax(s, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, True)
             if score > alpha and not s.aborted and (reduction or score < beta):
+                full_window = True
                 score = -negamax(s, depth - 1, -beta, -alpha, ply + 1, True)
+        # 走子尚未撤销：这一着若是对方最佳应着，续着还在表里
+        if s.capture_pv and ply == 1 and not s.aborted and score > best:
+            note_pv_reply(s, frms[i], tos[i], full_window)
         board_undo(&s.board)
         if s.aborted:
             return 0
@@ -452,6 +511,7 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
     cdef int n, i, prev_alpha, score
     cdef int best_score = -INF_SCORE
     cdef int best_frm = -1, best_to = -1
+    cdef bint captured
 
     n = generate_legal(&s.board, s.board.turn, False, False, frms, tos)
     if n == 0:
@@ -467,11 +527,22 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
         prev_alpha = alpha
         board_apply(&s.board, frms[i], tos[i])
         if i == 0:
+            captured = True
+            s.capture_root_frm = frms[i]
+            s.capture_root_to = tos[i]
+            s.capture_pv = True
             score = -negamax(s, depth - 1, -beta, -alpha, 1, True)
+            s.capture_pv = False
         else:
+            captured = False
             score = -negamax(s, depth - 1, -alpha - 1, -alpha, 1, True)
             if score > alpha and score < beta and not s.aborted:
+                captured = True
+                s.capture_root_frm = frms[i]
+                s.capture_root_to = tos[i]
+                s.capture_pv = True
                 score = -negamax(s, depth - 1, -beta, -alpha, 1, True)
+                s.capture_pv = False
         board_undo(&s.board)
         if s.aborted:
             break
@@ -486,6 +557,14 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
             best_to = tos[i]
             s.root_tt_frm = best_frm
             s.root_tt_to = best_to
+            # 窄窗口或未展开的着法没有应着记录，丢掉上一着的记录
+            if not captured or s.reply_root_frm != frms[i] or s.reply_root_to != tos[i]:
+                s.reply_root_frm = frms[i]
+                s.reply_root_to = tos[i]
+                s.reply_frm = -1
+                s.reply_to = -1
+                s.cont_frm = -1
+                s.cont_to = -1
         if score > alpha:
             alpha = score
             if alpha >= beta:
@@ -620,7 +699,14 @@ cdef int extract_pv(Searcher* s, int first_frm, int first_to, int max_len, bint 
         pv_tos[pv_len] = chosen_to
         pv_len += 1
         board_apply(&scratch, chosen_frm, chosen_to)
-        if tt_probe(board_hash(&scratch), &e_depth, &e_score, &e_flag, &e_frm, &e_to):
+        # 第 2、3 手优先用搜索当时记下的应着，避免事后被置换表盖掉
+        if pv_len == 1 and s.pv_reply_frm >= 0:
+            move_frm = s.pv_reply_frm
+            move_to = s.pv_reply_to
+        elif pv_len == 2 and s.pv_cont_frm >= 0:
+            move_frm = s.pv_cont_frm
+            move_to = s.pv_cont_to
+        elif tt_probe(board_hash(&scratch), &e_depth, &e_score, &e_flag, &e_frm, &e_to):
             move_frm = e_frm
             move_to = e_to
         else:
