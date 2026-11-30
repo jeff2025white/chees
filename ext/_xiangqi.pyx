@@ -2,6 +2,7 @@
 """Native Xiangqi search kernel (Board + movegen + evaluate + search)."""
 
 include "tables.pxi"
+include "value.pxi"
 include "board.pxi"
 include "movegen.pxi"
 include "evaluate.pxi"
@@ -10,13 +11,66 @@ include "search.pxi"
 cdef bint _TABLES_READY = False
 
 
+cdef void _apply_quiet_prior(scores):
+    cdef int i, n, bonus
+    n = len(scores)
+    if n > 8100:
+        n = 8100
+    for i in range(n):
+        bonus = scores[i]
+        if bonus < 0:
+            bonus = 0
+        elif bonus > 64:
+            bonus = 64
+        QUIET_PRIOR[i] = bonus
+    for i in range(n, 8100):
+        QUIET_PRIOR[i] = 0
+
+
 cdef void _ensure_init():
     global _TABLES_READY
     if not _TABLES_READY:
         _init_tables()
         _init_movegen_tables()
         tt_clear()
+        from engine.quiet_prior import ensure_loaded, table
+        from engine.value_net import active, bias, embed_flat, ensure_loaded as load_value
+        from engine.value_net import out_weights
+        ensure_loaded()
+        _apply_quiet_prior(table())
+        load_value()
+        _apply_value_net(active(), embed_flat(), out_weights(), bias())
         _TABLES_READY = True
+
+
+def reload_quiet_prior():
+    """把 engine.quiet_prior 里的表抄进原生核。"""
+    from engine.quiet_prior import table
+    _apply_quiet_prior(table())
+
+
+cdef void _apply_value_net(bint ok, float[::1] embed, float[::1] out, float bias):
+    global VALUE_READY, VALUE_BIAS
+    cdef int i, n
+    if not ok:
+        VALUE_READY = False
+        return
+    n = embed.shape[0]
+    if n != VALUE_NFEAT * VALUE_H or out.shape[0] != VALUE_H:
+        VALUE_READY = False
+        return
+    for i in range(n):
+        VALUE_EMBED[i] = embed[i]
+    for i in range(VALUE_H):
+        VALUE_OUT[i] = out[i]
+    VALUE_BIAS = bias
+    VALUE_READY = True
+
+
+def reload_value_net():
+    """把 engine.value_net 的权重抄进原生核。"""
+    from engine.value_net import active, bias, embed_flat, out_weights
+    _apply_value_net(active(), embed_flat(), out_weights(), bias())
 
 
 def native_available():
@@ -49,6 +103,46 @@ def evaluate_cells(cells, int turn):
     return evaluate_board(&b)
 
 
+def eval_line(cells, int turn, moves):
+    """走完 moves 后的红方视角分数。frm < 0 表示空着。用来核对增量累加器。"""
+    cdef CBoard b
+    cdef int buf[90]
+    cdef int i, frm, to
+    _ensure_init()
+    for i in range(90):
+        buf[i] = cells[i]
+    board_init_from_cells(&b, buf, turn)
+    for pair in moves:
+        frm = pair[0]
+        to = pair[1]
+        if frm < 0:
+            board_apply_null(&b)
+        else:
+            board_apply(&b, frm, to)
+    return evaluate_board(&b)
+
+
+def order_legal(cells, int turn):
+    """按原生核排序返回当前合法着法。不含置换表着法。"""
+    cdef CBoard b
+    cdef Searcher s
+    cdef int buf[90]
+    cdef int frms[MAX_MOVES]
+    cdef int tos[MAX_MOVES]
+    cdef int i, n
+    _ensure_init()
+    for i in range(90):
+        buf[i] = cells[i]
+    board_init_from_cells(&b, buf, turn)
+    searcher_init(&s, &b, 1.0, 1)
+    n = generate_legal(&b, turn, False, False, frms, tos)
+    order_moves(&s, frms, tos, n, 0, -1, -1)
+    out = []
+    for i in range(n):
+        out.append((frms[i], tos[i]))
+    return out
+
+
 def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
                  int top_n=2, bint fill_pv=True, int cancel_gen=-1):
     """Run iterative-deepening search; return a dict matching SearchOutcome fields.
@@ -68,7 +162,7 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
     cdef int pv_frms[64], pv_tos[64], pv_len
     cdef int cand_frm[8], cand_to[8], cand_n
     cdef CBoard scratch, saved
-    cdef int score, margin
+    cdef int score
     cdef list ranked_list, pv_list, results_snap, alts
     cdef tuple best_move_t
 
@@ -91,9 +185,12 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
     last_duration = 0.0
     results_snap = []
     alt_depth = 0
+    stop = "done"
+    depth_ms = []
 
     for depth in range(1, max_depth + 1):
         if last_duration and (now_sec() - s.start) + last_duration * 3.0 > s.time_limit:
+            stop = "time"
             break
         t0 = now_sec()
         if s.cancel_gen != SEARCH_GEN:
@@ -132,6 +229,7 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
         last_duration = now_sec() - t0
         if s.aborted:
             break
+        depth_ms.append((depth, int(last_duration * 1000)))
         if bm_frm < 0:
             elapsed = now_sec() - s.start
             return {
@@ -143,7 +241,9 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
                 "ranked": [],
                 "pv": [],
                 "alt_depth": 0,
-                "threads": s.root_threads,
+                "threads": 1,
+                "stop": stop,
+                "depth_ms": depth_ms,
             }
         have_best = 1
         best_depth = depth
@@ -154,6 +254,7 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
         for i in range(rn):
             results_snap.append(((rfrms[i], rtos[i]), rscores[i], bool(rexact[i])))
         if abs(bm_score) > MATE_SCORE - 1000:
+            stop = "mate"
             break
 
     elapsed = now_sec() - s.start
@@ -176,7 +277,9 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
             "ranked": ranked_list,
             "pv": pv_list,
             "alt_depth": 0,
-            "threads": s.root_threads,
+            "threads": 1,
+            "stop": stop,
+            "depth_ms": depth_ms,
         }
 
     # sort results by score desc for ranked seed
@@ -216,20 +319,7 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
     else:
         ranked_list = [((best_frm, best_to), best_score, True)]
 
-    margin = 50
-    if top_n > 0 and best_frm >= 0 and root.cells[best_to]:
-        for mv, sc, exact in ranked_list:
-            if mv[0] == best_frm and mv[1] == best_to:
-                continue
-            if not exact:
-                continue
-            if (not root.cells[mv[1]]) and (best_score - sc) < margin:
-                best_frm, best_to = mv[0], mv[1]
-                best_score = sc
-                ranked_list = [(mv, sc, True)] + [r for r in ranked_list if r[0] != mv]
-                break
-
-    # 已被新一轮打断时不再续搜主变，尽快把锁让给新线程
+    # 已被新一轮打断时不再续搜主变
     if s.cancel_gen != SEARCH_GEN:
         fill_pv = False
     # restore searcher board to root for PV
@@ -246,7 +336,9 @@ def search_cells(cells, int turn, double time_limit=4.0, int max_depth=9,
         "ranked": ranked_list,
         "pv": pv_list,
         "alt_depth": alt_depth,
-        "threads": s.root_threads,
+        "threads": 1,
+        "stop": stop,
+        "depth_ms": depth_ms,
     }
 
 

@@ -9,14 +9,15 @@
     │         图片显示窗口          ├──────────────────┤
     │                              │  操作按钮 / 拉杆  │
     │                              ├──────────────────┤
-    ├──────────────────────────────┤  日志（处理步骤）│
+    ├──────────────────────────────┤  日志（异常 / #序号）│
     │  [◀]  文件名 (3/8)  [▶]      │                  │
     └──────────────────────────────┴──────────────────┘
 
 自动监听（Windows）：找「手游助手」窗口 → 每 0.5s 截客户区
 → 墨迹动画（开关，默认关）→ analyze_array → 主将判定棋盘 → 行棋方（头像绿量 / 局面差分，可关）
 → 我方棋子+全盘相对「上次开搜」未变则跳过；对方行棋（判定开时）不改已算基准；计算中局面再变则打断并另开线程。
-默认不落盘；「自动截图」拉杆 >0 时写入 images/auto/ 并环形保留。
+每算出一步，界面只追加一行 `#序号`，完整棋局写入 logs/moves.log（序号相同）。标准开局标【开局】并清空落盘、从 #1 重计。
+截图默认不落盘；「自动截图」拉杆 >0 时写入 images/auto/ 并环形保留。
 本窗标题可显示为「QQ游戏」，与截图目标关键字分开。
 """
 
@@ -39,10 +40,10 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from engine import decide_position
+from engine.decide import strength_budget
 from engine.fx_overlay import detect_board_fx
 from engine.recognize import (
-    BOARD_CALIB_H,
-    BOARD_CALIB_W,
+    known_board_size,
     analyze_array,
     analyze_image,
     annotate,
@@ -56,6 +57,7 @@ from engine.turn_side import (
     to_move_label,
 )
 from ui.advice import AdviceView
+from ui.move_log import MOVE_LOG_PATH, MoveLog, ui_summary
 from ui.prefs import (
     get_advice_enabled,
     get_depth,
@@ -94,7 +96,7 @@ AUTO_CAPTURE_INTERVAL = 0.5
 
 
 # 启动窗口尺寸（物理像素）
-WINDOW_W, WINDOW_H = 1064, 768
+WINDOW_W, WINDOW_H = 1500, 1500
 
 
 class FlatButton(tk.Label):
@@ -150,7 +152,7 @@ def _enable_dpi_awareness():
     """让 Tkinter 按物理像素计算窗口尺寸。
 
     Windows 默认会对未声明 DPI 感知的程序做位图拉伸，系统缩放 125%/150% 时
-    geometry("1064x768") 得到的实际像素并非标称宽高。
+    geometry("1500x1500") 得到的实际像素并非标称宽高。
     """
     if sys.platform != "win32":
         return
@@ -356,6 +358,7 @@ class ChessApp:
         self._auto_stop = threading.Event()
         self._computing = threading.Event()     # 有搜索线程在跑
         self._calc_seq = 0                       # 世代；旧结果对不上就丢弃
+        self._move_log = MoveLog(MOVE_LOG_PATH)  # 着法落盘；序号与界面 #N 相同
         self._last_grid_str = None               # 上次「开始计算」时的全盘串（跳过判定用）
         self._last_grid = None                   # 上一局面 grid（行棋方差分；对方跳过也可更新）
         self._last_our_sig = None                # 上次「开始计算」时的我方棋子签名
@@ -460,7 +463,7 @@ class ChessApp:
         depth_box = tk.Frame(mid_body, bg=PANEL)
         depth_box.pack(fill="x", pady=(4, 0))
         _depth0 = get_depth()
-        self.lbl_depth = tk.Label(depth_box, text=f"迭代深度：{_depth0} 层", bg=PANEL, fg=FG,
+        self.lbl_depth = tk.Label(depth_box, text=f"棋力：{_depth0}", bg=PANEL, fg=FG,
                                   font=UI_FONT, anchor="w")
         self.lbl_depth.pack(fill="x")
 
@@ -473,6 +476,8 @@ class ChessApp:
             command=lambda v: self.depth_var.set(int(round(float(v)))),
         )
         self.scale_depth.pack(fill="x")
+        tk.Label(depth_box, text="低 ←　　　　　　→ 高", bg=PANEL, fg="#8a93a8",
+                 font=("Microsoft YaHei", 9), anchor="center").pack(fill="x", pady=(2, 0))
 
         keep_box = tk.Frame(mid_body, bg=PANEL)
         keep_box.pack(fill="x", pady=(6, 0))
@@ -490,62 +495,61 @@ class ChessApp:
         )
         self.scale_auto_keep.pack(fill="x")
 
+        # 四个开关：左右两列，每列两个（与上方按钮行一致）
+        chk_box = tk.Frame(mid_body, bg=PANEL)
+        chk_box.pack(fill="x", pady=(8, 0))
+        chk_box.columnconfigure(0, weight=1, uniform="ops_chk")
+        chk_box.columnconfigure(1, weight=1, uniform="ops_chk")
+
+        def _chk(text, variable, command):
+            return tk.Checkbutton(
+                chk_box, text=text, variable=variable, command=command,
+                bg=PANEL, fg=FG, selectcolor=BTN_BG,
+                activebackground=PANEL, activeforeground=FG,
+                font=UI_FONT, anchor="w", highlightthickness=0, bd=0,
+            )
+
         # 棋子兵种文字开关（记忆偏好；切换后立刻重绘当前标注）
         self._show_piece_labels = get_show_piece_labels(True)
         self.show_labels_var = tk.BooleanVar(value=self._show_piece_labels)
-        self.chk_labels = tk.Checkbutton(
-            mid_body,
-            text="棋子上显示兵种",
-            variable=self.show_labels_var,
-            command=self._on_show_labels_change,
-            bg=PANEL, fg=FG, selectcolor=BTN_BG,
-            activebackground=PANEL, activeforeground=FG,
-            font=UI_FONT, anchor="w", highlightthickness=0, bd=0,
+        self.chk_labels = _chk(
+            "棋子上显示兵种", self.show_labels_var, self._on_show_labels_change,
         )
-        self.chk_labels.pack(fill="x", pady=(8, 0))
 
         # 棋局解说生成/刷新（默认关；开后才写解说面板）
         self._advice_enabled = get_advice_enabled(False)
         self.advice_var = tk.BooleanVar(value=self._advice_enabled)
-        self.chk_advice = tk.Checkbutton(
-            mid_body,
-            text="生成棋局解说",
-            variable=self.advice_var,
-            command=self._on_advice_enabled_change,
-            bg=PANEL, fg=FG, selectcolor=BTN_BG,
-            activebackground=PANEL, activeforeground=FG,
-            font=UI_FONT, anchor="w", highlightthickness=0, bd=0,
+        self.chk_advice = _chk(
+            "生成棋局解说", self.advice_var, self._on_advice_enabled_change,
         )
-        self.chk_advice.pack(fill="x", pady=(4, 0))
 
         # 行棋方判定：开=对方行棋跳过；关=仍算着法（无棋盘/局面未变照常跳过；墨迹动画另有开关）
         self._turn_detect_enabled = get_turn_detect_enabled(True)
         turn_side.TURN_DETECT_ENABLED = self._turn_detect_enabled
         self.turn_detect_var = tk.BooleanVar(value=self._turn_detect_enabled)
-        self.chk_turn_detect = tk.Checkbutton(
-            mid_body,
-            text="判断行棋方（关则双方都算）",
-            variable=self.turn_detect_var,
-            command=self._on_turn_detect_change,
-            bg=PANEL, fg=FG, selectcolor=BTN_BG,
-            activebackground=PANEL, activeforeground=FG,
-            font=UI_FONT, anchor="w", highlightthickness=0, bd=0,
+        self.chk_turn_detect = _chk(
+            "判断行棋方（关则双方都算）",
+            self.turn_detect_var, self._on_turn_detect_change,
         )
-        self.chk_turn_detect.pack(fill="x", pady=(4, 0))
 
         # 墨迹动画：开=中部墨云/吃/将军时跳过本帧识别；默认关，直接识别
         self._fx_detect_enabled = get_fx_detect_enabled(False)
         self.fx_detect_var = tk.BooleanVar(value=self._fx_detect_enabled)
-        self.chk_fx_detect = tk.Checkbutton(
-            mid_body,
-            text="检测墨迹动画（开则跳过该帧）",
-            variable=self.fx_detect_var,
-            command=self._on_fx_detect_change,
-            bg=PANEL, fg=FG, selectcolor=BTN_BG,
-            activebackground=PANEL, activeforeground=FG,
-            font=UI_FONT, anchor="w", highlightthickness=0, bd=0,
+        self.chk_fx_detect = _chk(
+            "检测墨迹动画（开则跳过该帧）",
+            self.fx_detect_var, self._on_fx_detect_change,
         )
-        self.chk_fx_detect.pack(fill="x", pady=(4, 0))
+
+        for i, chk in enumerate((
+            self.chk_labels, self.chk_advice,
+            self.chk_turn_detect, self.chk_fx_detect,
+        )):
+            row, col = divmod(i, 2)
+            chk.grid(
+                row=row, column=col, sticky="w",
+                padx=(0 if col == 0 else 6, 0),
+                pady=(0 if row == 0 else 4, 0),
+            )
 
         self.btn_play = FlatButton(
             mid_body, text="人机对弈 →", font=UI_FONT_B, command=self.open_play,
@@ -784,13 +788,7 @@ class ChessApp:
         # 监听中：暂停自动截帧，避免与本次手动重算抢结果
         if self._auto_running:
             self._computing.set()
-        turn_hint = (
-            "识别行棋方" if turn_side.TURN_DETECT_ENABLED else "行棋判定关·仍计算"
-        )
-        self._begin_round(
-            f"重新截图 · {name}（{pil_img.width}×{pil_img.height}）"
-            f" · 深度{depth} · {turn_hint}"
-        )
+        self._begin_round()
         self.root.after(80, self._poll_result)
         seq, token = self._next_calc_seq()
         threading.Thread(
@@ -872,18 +870,12 @@ class ChessApp:
         self.btn_open.configure(state="disabled")
         self.btn_calc.configure(state="disabled")
         keep = int(self.auto_keep_var.get())
-        keep_txt = "不落盘" if keep <= 0 else f"保留最近{keep}张"
-        win_title = self._hwnd_title(hwnd) or "?"
+        keep_txt = "截图不存" if keep <= 0 else f"截图保留最近{keep}张"
         self._write_log([])
         self._size_warn_key = None
-        self._log_step(f"启动自动监听 · 截图{keep_txt}")
         self._log_step(
-            f"标定尺寸 · {BOARD_CALIB_W}×{BOARD_CALIB_H}"
-            f"（客户区不符时会提醒）",
-        )
-        self._log_step(
-            f"目标窗 · hwnd={int(hwnd)} · 「{win_title}」"
-            f" · 关键字「{TARGET_WINDOW_NAME}」 · 深度{self.depth_var.get()}"
+            f"启动自动监听 · 棋力{self.depth_var.get()} · {keep_txt}"
+            f" · 着法日志 {self._move_log.path}"
         )
         self._advice_update("show_waiting")
         self._set_work("wait", "监听中 · 等待局面")
@@ -1048,45 +1040,22 @@ class ChessApp:
             # 我方棋子未变 → 不刷画面（保留标注线）
             # 且全盘未变 → 不必计算
             if our_same and not full_changed:
-                reason = "our_same"
-                if reason != self._auto_skip_reason:
-                    self._auto_skip_reason = reason
+                if self._auto_skip_reason != "our_same":
+                    self._auto_skip_reason = "our_same"
                     waiting = "监听中 · 计算中" if self._computing.is_set() else "监听中 · 等待局面"
                     self.root.after(0, lambda w=waiting: self._set_work("wait", w))
-                    self._log_listen(
-                        flow,
-                        f"跳过 · 局面未变 · 红{r_cnt}/黑{b_cnt} · {side_txt}",
-                        brief=True,
-                    )
                 self._auto_stop.wait(interval)
                 continue
 
             # 我方未变但全盘有变 → 不刷画面；对方可能已动，继续判定是否计算
             if our_same and full_changed:
-                reason = "our_same_board_changed"
-                if reason != self._auto_skip_reason:
-                    self._auto_skip_reason = reason
-                    tip = (
-                        f"我方棋子未变 · 全盘有变（对方可能已动）· 保留标注"
-                        f" · 帧{fw}x{fh} · 行棋={turn_txt}"
-                        f" · 继续判定是否计算"
-                    )
-                    self.root.after(0, lambda s=tip: self._log_step(s))
+                self._auto_skip_reason = "our_same_board_changed"
             else:
                 # 我方棋子有变或首次 → 刷新原图（旧标注作废）
                 self.root.after(0, lambda p=pil_img: self._auto_show_raw(p))
 
-            # 计算还没结束又变了局面：打断上一轮，下面另开线程算这一帧
-            if self._computing.is_set():
-                why = (
-                    "首次" if first_time
-                    else ("我方棋子有变" if not our_same else "全盘有变")
-                )
-                self._log_listen(
-                    flow,
-                    f"局面已变 · 另开计算 · {why} · 帧{fw}x{fh} · {side_txt} · 行棋={turn_txt}",
-                    warn=True,
-                )
+            # 计算还没结束又变了局面：打断上一轮，下面另开线程算这一帧。
+            # 旧结果被丢弃时界面只写「上一轮中止」，这里不再重复一行。
 
             # 清除等待态去重（进入新决策前）
             if self._auto_skip_reason is not None:
@@ -1112,12 +1081,6 @@ class ChessApp:
                 if reason != self._auto_skip_reason:
                     self._auto_skip_reason = reason
                     self.root.after(0, lambda: self._set_work("wait", "监听中 · 对方行棋"))
-                    self._log_listen(
-                        flow,
-                        f"跳过 · 对方行棋 · {change_txt} · {side_txt}",
-                        warn=True,
-                        brief=True,
-                    )
                 self._auto_stop.wait(interval)
                 continue
 
@@ -1137,18 +1100,16 @@ class ChessApp:
                 f" · {side_txt} · 命中{analysis.hit}"
                 f" · view={view}"
                 f"{turn_part}"
-                f" · 深度{self.depth_var.get()}"
+                f" · 棋力{self.depth_var.get()}"
                 f" · 开始计算"
             )
-            self.root.after(0, lambda s=step: self._begin_round(s))
+            self.root.after(0, self._begin_round)
             self._computing.set()
             self._busy = True
             self.root.after(80, self._poll_result)
             save_path = self._save_auto_frame_if_needed(pil_img)
             if save_path:
                 analysis.path = save_path
-                self.root.after(0, lambda p=save_path: self._log_step(
-                    f"已落盘 · {os.path.basename(p)}"))
 
             depth = self.depth_var.get()
             flow.title = step
@@ -1243,13 +1204,10 @@ class ChessApp:
         self.base_image = pil_img
         self._render()
 
-    def _begin_round(self, first_step=None):
-        """每轮计算开始：解说开则清空面板；日志保留，用分隔线标出新一轮。"""
+    def _begin_round(self):
+        """每轮计算开始：解说清空。正常过程不写滚动日志，结果只留一行 #序号。"""
         self._set_work("calc", "计算中")
         self._advice_update("clear_analyzing")
-        self._log_step("——")
-        if first_step:
-            self._log_step(first_step)
 
     def _auto_window_lost(self):
         self.stop_auto_listen()
@@ -1290,7 +1248,7 @@ class ChessApp:
 
     def _on_depth_change(self, *_args):
         d = self.depth_var.get()
-        self.lbl_depth.configure(text=f"迭代深度：{d} 层")
+        self.lbl_depth.configure(text=f"棋力：{d}")
         set_depth(d)
 
     def _on_show_labels_change(self):
@@ -1403,7 +1361,7 @@ class ChessApp:
         cores = int(info.get("threads") or 1)
         core_note = f" · {cores}核" if cores > 1 else ""
         return (
-            f"滑条{max_depth} · 达到{info.get('depth', 0)}"
+            f"棋力{max_depth} · 达到{info.get('depth', 0)}"
             f" · 推演{pv_len}步 · {info.get('nodes', 0)}节点"
             f" · 引擎{info.get('time_ms', 0)}ms · 预算{time_limit:.1f}s · {src}{core_note}"
         )
@@ -1425,7 +1383,7 @@ class ChessApp:
 
     def _search_and_queue(self, analysis, max_depth, flow, seq):
         """搜索 + 标注，结果入队。"""
-        time_limit = min(90.0, max(4.0, 2.5 * (3 ** (max_depth - 4))))
+        max_depth, time_limit = strength_budget(max_depth)
         decision = decide_position(
             grid=analysis.grid_str,
             side=analysis.view_side,
@@ -1464,8 +1422,8 @@ class ChessApp:
         name = os.path.basename(self.current_path)
         depth = self.depth_var.get()
         path = self.current_path
-        flow = _Flow(f"计算 · {name} · 深度{depth}")
-        self._begin_round(flow.title)
+        flow = _Flow(f"计算 · {name} · 棋力{depth}")
+        self._begin_round()
         seq, token = self._next_calc_seq()
         threading.Thread(
             target=self._calc_worker, args=(path, depth, flow, seq, token), daemon=True,
@@ -1530,7 +1488,7 @@ class ChessApp:
 
     def _calc_done(self, analysis, decision, pil, error, flow=None, seq=None):
         if seq != self._calc_seq:
-            self._log_step("上一轮中止 · 局面已变")
+            self._log_step("上一轮中止 · 局面已变", warn=True)
             if self._busy or self._computing.is_set():
                 self.root.after(80, self._poll_result)
             return
@@ -1545,9 +1503,8 @@ class ChessApp:
             self._set_work("wait", "监听中 · 等待局面")
 
         img_name = os.path.basename(self.current_path or "")
-        if flow is not None:
-            self._log_flow(flow, warn=error is not None, skip_title=True)
         if error is not None:
+            self._log_flow(flow, warn=True, skip_title=True)
             self._log_step(
                 f"计算失败 · {img_name or '<auto>'} · {type(error).__name__}: {error}",
                 warn=True,
@@ -1576,50 +1533,27 @@ class ChessApp:
 
         # 棋局解说由 ui.advice 主输出（开关控制）；过程信息只进日志
         self._advice_update("show_decision", analysis, decision)
-        self._log_calc_process(analysis, decision, img_name, timed=flow is not None)
+        self._log_calc_process(analysis, decision)
 
-    def _log_calc_process(self, analysis, decision, img_name="", timed=False):
-        """过程日志：识别概况 / 最佳着 / 搜索统计（不进解说面板）。"""
-        side_txt = "红方在下" if analysis.red_bottom else "黑方在下"
-        inp = decision.get("input") or {}
-        our_side = inp.get("view_side") or inp.get("our_side") or analysis.view_side
-        turn = inp.get("side_to_move", "red")
-        turn_txt = "红方行棋" if turn == "red" else "黑方行棋"
-        our_txt = "红" if our_side == "red" else "黑"
-        ih, iw = analysis.image.shape[:2]
-        if img_name:
-            self._log_step(f"当前图片 · {img_name} · {iw}×{ih}")
-        self._log_size_mismatch(iw, ih, force=True)
-        self._log_step(
-            f"识别结果 · 红{analysis.red_count}/黑{analysis.black_count}"
-            f" · {side_txt}（我方={our_txt}） · {turn_txt}"
-            f" · 命中{analysis.hit} · view={analysis.view_side}"
-            f" · path={getattr(analysis, 'path', '') or '?'}"
-        )
-        best = decision.get("best_move")
-        search_info = decision.get("search") or {}
-        if not best:
+    def _log_calc_process(self, analysis, decision):
+        """落盘完整记录，界面只留同一序号的一行。异常另起一行。"""
+        try:
+            seq = self._move_log.append(analysis, decision)
+        except OSError as exc:
+            self._log_step(f"着法日志写入失败：{exc}", warn=True)
+            return
+        self._log_step(ui_summary(seq, decision))
+        if not getattr(analysis, "valid", True):
+            self._log_step(f"#{seq}  识别未通过校验", warn=True)
+        if not decision.get("best_move"):
             self._log_step(
-                f"计算无着法：{decision.get('message', '没有可走的着法')}",
+                f"#{seq}  {decision.get('message', '没有可走的着法')}",
                 warn=True,
             )
-            return
-        self._log_step(
-            f"最佳着 · {best.get('chinese', '?')} ({best.get('iccs', '?')})"
-            f" · {best.get('score_text', '?')}"
-        )
-        if timed:
-            return
-        src = "开局库+" if search_info.get("book") else ""
-        depth_n = search_info.get("depth", 0)
-        nodes = search_info.get("nodes", 0)
-        secs = search_info.get("time_ms", 0) / 1000.0
-        pv_len = len((decision.get("pv") or {}).get("chinese") or [])
-        self._log_step(
-            f"计算完成 · {src}深度{depth_n}"
-            f" · 推演{pv_len}步 · {nodes:,}节点 · {secs:.1f}s"
-            f" · book={'是' if search_info.get('book') else '否'}"
-        )
+        image = getattr(analysis, "image", None)
+        if image is not None:
+            ih, iw = image.shape[:2]
+            self._log_size_mismatch(iw, ih, force=True)
 
     # --------------------------------------------------------------- 工具
     def _write_text(self, widget, parts):
@@ -1696,7 +1630,7 @@ class ChessApp:
     def _log_size_mismatch(self, width, height, *, force=False):
         """截图尺寸与标定不符时写提醒+调整建议；同尺寸默认只提醒一次。"""
         key = (int(width), int(height))
-        if key == (BOARD_CALIB_W, BOARD_CALIB_H):
+        if known_board_size(key[0], key[1]):
             self._size_warn_key = None
             return
         if not force and key == self._size_warn_key:

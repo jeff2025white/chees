@@ -1,6 +1,6 @@
 # 着法计算逻辑文档
 
-代码位置：`engine/`（board / movegen / evaluate / search / book / decide / explain / notation）
+代码位置：`engine/`（board / movegen / evaluate / value_net / quiet_prior / search / book / decide / explain / notation）
 
 人机对弈界面 `ui/play.py` 也走同一 `decide_position`（`top_n=0, fill_pv=False`）。
 
@@ -43,7 +43,7 @@ decide_position(
 ) -> dict
 ```
 
-残局自动加深：建盘后在**手动传入的 max_depth 之上**按 `piece_count` 加层（≤12 → +3，≤16 → +2，≤20 → +1；封顶 15），`time_limit` 按 `2^加成` 放大（封顶 90s）。分析页与对弈页均生效。
+搜索深度与界面棋力档一致，不按子数加深。棋力档的时间由 `strength_budget()` 给出，对弈页与分析页相同。残局只放宽时间：`piece_count` ≤12 → ×8，≤16 → ×4，≤20 → ×2；放大后不超过 90s，棋力档已经更长时不再压短。
 
 ### 1.3 输出结构概览
 
@@ -95,7 +95,7 @@ decide_position(
 
 代码位置：`engine/board.py` + `engine/constants.py`
 
-`Board` 增量维护 `piece_count` 与 `base_score`（子力+PST+深入惩罚），`apply`/`undo` 同步更新，供 `evaluate()` 使用。`is_opening()` 为 O(1)。
+`Board` 增量维护 `piece_count` 与 `base_score`（只含子力 + PST，不含深入惩罚）。价值网络的累加器在原生核的棋盘上增量维护，不放在 Python `Board` 里。`is_opening()` 为 O(1)，只供手写评估使用。
 
 ### 2.1 坐标与编码
 
@@ -120,8 +120,8 @@ type : KING=1, ADVISOR=2, ELEPHANT=3, HORSE=4, CHARIOT=5, CANNON=6, PAWN=7
 | 兵种 | value | 说明 |
 |------|------:|------|
 | KING 帅/将 | 60000 | 杀棋阈值 MATE=100000，远大于任何价值 |
-| CHARIOT 车 | 900 | 最强进攻子 |
-| CANNON 炮 | 450 | |
+| CHARIOT 车 | 1200 | 最强进攻子；直线快于马 |
+| CANNON 炮 | 650 | 高于马 |
 | HORSE 马 | 400 | |
 | ADVISOR 仕/士 | 200 | |
 | ELEPHANT 相/象 | 200 | |
@@ -139,7 +139,7 @@ class Board:
     hash_stack: List       # Zobrist 哈希历史，用于重复局面检测
     kings: List[int]       # [红帅sq, 黑将sq]，-1 表示不在棋盘上
     piece_count: int       # 当前棋子数，走子/撤销时增量维护
-    base_score: int        # 子力+PST+深入惩罚，走子/撤销时增量维护
+    base_score: int        # 子力+PST，走子/撤销时增量维护；深入惩罚不在这里
 ```
 
 ### 2.3 Zobrist 哈希
@@ -318,20 +318,21 @@ game_status(board, color) → (status, legal_moves)
 - **红方视角**：`evaluate(board) → int`，正数 = 红方占优，单位厘兵
 - **指定方视角**：`evaluate_for(board, color)`，非红方时取负
 - 搜索中 `turn` 是 BLACK 时把 `stand = -evaluate(board)`
-- **增量**：`Board.base_score` = 子力 + PST + 深入惩罚；`evaluate` 在其上单次扫盘补算出子 / 将帅安全 / 车炮控线
+- **价值网络（默认）**：`engine/models/value_net.bin` 存在时，`evaluate` 用网络分，不再扫盘。原生核为红、黑各放一条 128 维累加器，格子翻到视角方底线在下，两边共用 `engine/value_net.py` 里的权重。走子只改动过的棋子；`SIDE_FEAT` 只加在即将走子的那条累加器上。网络输出先夹在 ±8000。训练标签是人类对局胜负，手写子力只作尺度锚。叶子分 = 不含将帅的子力 + 位置分 + 行棋方一步能兑现的最大吃子收益。位置分 = 网络分 − 子力，再限制在 ±300（`NET_POS_CAP`）。吃子收益按被吃子计算；落点能被吃回时改成被吃子减攻击子。Python `anchor_net` / `threat_delta` 与原生 `evaluate_board` 同一公式。细则见 [phase-strategy.md](phase-strategy.md)。
+- **手写回退**：文件缺失或损坏时走 `evaluate_handcrafted`。`Board.base_score` = 子力 + PST；其上单次扫盘补算出子、将帅安全、车炮控线和开局深入。
 
-**子力+PST 公式**：
+手写子力 + PST（深入惩罚在扫盘里按 `is_opening()` 另加，不进 `base_score`）：
 
 ```python
-红方棋子 sq 处：+ PIECE_VALUE[ptype] + PST_FLAT[ptype][sq] + deep(piece,sq)
-黑方棋子 sq 处：- PIECE_VALUE[ptype] - PST_FLAT[ptype][mirror[sq]] + deep(piece,sq)
+红方棋子 sq 处：+ PIECE_VALUE[ptype] + PST_FLAT[ptype][sq]
+黑方棋子 sq 处：- PIECE_VALUE[ptype] - PST_FLAT[ptype][mirror[sq]]
 ```
 
-`mirror[sq]` = `(9 - r) * 9 + c`，黑方上下翻转后复用红方位置表。另有开局出子、控线、将帅安全项。
+`mirror[sq]` = `(9 - r) * 9 + c`，黑方上下翻转后复用红方位置表。
 
-开局出子（仅 `is_opening()`）：快出车（离原位 +18，抬离底线再 +12/+6）> 出马 +22 / 半场中炮 +26 > 挺兵 +14；炮入对方兵线 −80。细则见 [phase-strategy.md](phase-strategy.md)。
+开局出子只在手写回退且 `is_opening()` 时生效：快出车（离原位 +18，抬离底线再 +12/+6）> 出马 +22 / 半场中炮 +26 > 挺兵 +14；炮入对方兵线 −80。
 
-### 4.2 位置表设计原则
+### 4.2 位置表设计原则（仅手写回退）
 
 - 7 张 10×9 表，数值量级 **±60 以内**（保证子力价值主导，位置只是微调）
 - 表行序同内部坐标：row 0 = 黑方底线，row 9 = 红方底线
@@ -408,7 +409,7 @@ search(board, time_limit=4.0, max_depth=8, top_n=2, fill_pv=True)
   │   └─ TimeUp → break
   │
   ├─ top_n>0：备选浅搜复核（完整窗口）；top_n<=0 跳过
-  ├─ 软偏好（仅 top_n>0 且备选 exact）：吃子与布局分差极小时优先布局
+  ├─ 备选只用于展示，不替换最佳着法
   ├─ extract_pv(best, fill=fill_pv)
   └─ SearchOutcome(...)
 ```
@@ -420,7 +421,8 @@ negamax(depth, alpha, beta, ply, allow_null=True):
   1) 重复局面 → 0
   2) depth <= 0 → quiesce(...)
   3) 定长 TT probe（depth-prefer 存储）
-  4) 空着剪枝：未将军且 depth≥3 时 R=2/3，失败高则截断
+  4) 空着剪枝：未将军、子数≥13 且 depth≥3 时 R=2/3，失败高则截断
+  4b) 正向 futility：根以下、未将军、depth≤2 时，静态分加 300（深度 1）或 550（深度 2）仍不高于 alpha，则跳过安静着；不剪吃子、将军、置换表着法
   5) generate_legal → _order_moves
   6) LMR：靠后安静着法先减层，失败高则完整重搜
   7) 存 TT flag（EXACT / LOWER / UPPER）
@@ -437,15 +439,15 @@ negamax(depth, alpha, beta, ply, allow_null=True):
 
 ### 5.4 置换表
 
-模块级定长数组，`TT_SIZE = 2^20`，下标 `key & (TT_SIZE-1)`，存完整 key 防误命中；**depth-prefer** 替换。
+原生核里的定长数组，槽数 `2^20`，下标 `key & (TT_SIZE-1)`，存完整 key 防误命中；**depth-prefer** 替换。
 
 `e_flag ∈ {TT_EXACT, TT_LOWER, TT_UPPER}`，含义同标准 alpha-beta TT。
 
 ### 5.5 着法排序
 
-优先级：TT 着法 > MVV-LVA（+ 轻微 SEE 微调）吃子 > 杀手 > 历史启发。
+优先级：TT 着法 > MVV-LVA 吃子 > 杀手 > 历史启发 + 安静着法先验。单线程，置换表不加锁。子数 ≤12 关闭空着剪枝。
 
-开局时进攻子深入对方底线的吃子会降级，避免乱吃。
+吃子不再按开局或吃兵降权，排序时也不做静态交换。先验来自 `engine/models/quiet_prior.bin`（8100 格 from-to，加分 0..64），只加在非吃子、非置换表、非杀手着法上。缺文件或全零时排序与没有先验时相同。
 
 **杀手 / 历史**：beta 截断的非吃子写入杀手；`history[mv] += depth²`。
 
@@ -657,11 +659,11 @@ pixel_y = margin_y + row * cell_h
 | # | 局限 | 影响 | 可接受性 |
 |---|------|------|---------|
 | 1 | 重复局面一律判和（返回 0） | 长将/长捉应判负但现在按和棋 | 中残局长将时评分偏乐观，但不会严重误导决策 |
-| 2 | 搜索深度无 futility pruning | 残局浅搜时仍会走一些明显没用的着法 | 时间限制 4 秒 + 迭代加深 6-8 层基本够用 |
-| 3 | PST 表单一，无开局/中局/残局切换 | 开局时马在底线和活跃区只有 ±26 差异 | 开局主要靠子力价值主导，PST 只是微调 |
+| 2 | 只有深度 ≤2 的正向 futility，余量 300/550，低于一车 | 浅层仍会展开不少安静着；反向 futility 已去掉，避免误剪掉车、炮级别的变化 | 吃子、将军、置换表着法不剪 |
+| 3 | 手写 PST 一张表走完全局 | 只在价值网络文件缺失时生效 | 默认评估是价值网络，不按阶段换表 |
 | 4 | 静态搜索差值剪枝固定 +200 | 子力差接近边界时可能剪掉重要着法 | 实际测试中很少触发 |
 | 5 | 主变提取依赖 TT 链 | TT 断链则 PV 缩短 | 分析页 `fill_pv=True` 可浅层续搜；对弈 `fill_pv=False` 只跟 TT |
-| 6 | SEE 仅为粗近似 | 复杂交换排序不准 | 排序以 MVV-LVA 为主，SEE 只作微调 |
+| 6 | 排序不做静态交换 | 同价值吃子不分有根无根 | 吃子顺序只看 MVV-LVA，交换由搜索展开 |
 
 ---
 
@@ -673,14 +675,14 @@ COLS = 9; ROWS = 10; SQUARES = 90
 RED = 0; BLACK = 1
 EMPTY = 0
 KING=1, ADVISOR=2, ELEPHANT=3, HORSE=4, CHARIOT=5, CANNON=6, PAWN=7
-PIECE_VALUE = {KING:60000, CHARIOT:900, CANNON:450, HORSE:400, ADVISOR:200, ELEPHANT:200, PAWN:100}
+PIECE_VALUE = {KING:60000, CHARIOT:1200, CANNON:650, HORSE:400, ADVISOR:200, ELEPHANT:200, PAWN:100}
 
 # search.py
 MATE = 100000
 INF  = 10_000_000
 MAX_PLY = 64
-TT_SIZE = 1 << 20
 ASPIRATION = 60
+# 置换表在 engine._xiangqi，槽数 1 << 20
 ```
 
 ---
@@ -690,11 +692,12 @@ ASPIRATION = 60
 ```
 constants.py
     ↑
-board.py  ←→ evaluate.py（增量 base_score / piece_base_term）
-    ↑
+board.py  ←→ evaluate.py（手写 base_score；无网络时的叶子分）
+    ↑          ↑
+    │       value_net.py（默认叶子分；累加器在原生核；位置分相对子力 ±300）
 movegen.py / book.py / notation.py / explain.py
     ↑
-search.py
+search.py  ← quiet_prior.py（安静着排序加分）
     ↑
 decide.py   ← 顶层入口 decide_position
     ↑
@@ -707,10 +710,10 @@ ui/app.py（截图分析）  ui/play.py（人机对弈）
 
 ### 12.1 结论先行
 
-1. **人机对弈默认“深度 8”是最大迭代深度，不是保证完成 8 层。** 引擎从 1 层开始逐层加深，并根据剩余时间和上一层耗时决定是否继续。
-2. `ui/play.py` 在深度 8 时传入的搜索预算是 **30 秒封顶**（深度 7 约 18.75 秒），不是固定每次算满预算。实际墙钟时间还包含合法性检查、开局库、结果解释、坐标转换、线程排队与界面刷新，并受超时检测粒度和系统调度影响。native 下默认档通常远早于预算返回。
-3. 2026-11-18 已编译 `engine/_xiangqi.cp310-win_amd64.pyd`，复测 `native_available=True`。默认 `search()` 现在优先走 **`engine._xiangqi` Cython 原生核**；只有扩展不存在或无法导入的环境才回退到 `search_python()`。已经运行的旧界面需要重启后才能加载新扩展。
-4. 对弈路径明确设置 `top_n=0, fill_pv=False`，因此**不做备选着法复核、不启用吃子/布局软偏好，也不为补全长主变额外续搜**。主要耗时在 Negamax + 静态搜索的节点展开，而不是界面绘图。
+1. **界面棋力档是目标搜索层数，不是保证完成那么多层。** 引擎从 1 层开始逐层加深，并根据剩余时间和上一层耗时决定是否继续。对弈和自动监听共用 `strength_budget()`。
+2. 棋力 9 的搜索预算是 **90 秒**（棋力 7 为 32 秒，棋力 6 为 16 秒），不是固定每次算满预算。实际墙钟时间还包含合法性检查、开局库、结果解释、坐标转换、线程排队与界面刷新。算完目标层就返回，native 下常常早于预算结束。
+3. `search()` 只走 **`engine._xiangqi` Cython 原生核**。扩展不存在或无法导入时抛出 `RuntimeError`，并提示 `python setup.py build_ext --inplace`。已经运行的旧界面需要重启后才能加载新扩展。
+4. 对弈路径明确设置 `top_n=0, fill_pv=False`，因此**不做备选着法复核，也不为补全长主变额外续搜**。主要耗时在 Negamax + 静态搜索的节点展开，而不是界面绘图。
 5. 开局库命中时对弈路径直接返回库着法，可能接近瞬时；脱库后的复杂中局更可能用满搜索预算。因此“每次约 10 秒”应理解为当前一批局面的体感范围，不是所有局面的固定耗时。
 
 ### 12.2 从玩家落子到电脑落子的完整流程
@@ -726,7 +729,7 @@ ui/app.py（截图分析）  ui/play.py（人机对弈）
           ▼
       _engine_worker(fen, max_depth)
           │
-          ├─ time_limit = min(30, max(2.5, 1.2 × 2.5^(max_depth-4)))
+          ├─ depth, time_limit = strength_budget(棋力档)
           └─ decide_position(
                  fen=fen, side="black", view_side="red",
                  max_depth=max_depth, time_limit=time_limit,
@@ -736,16 +739,13 @@ ui/app.py（截图分析）  ui/play.py（人机对弈）
                   ├─ game_status() 生成当前合法着法并判断状态
                   ├─ lookup_book() 查开局库
                   │    └─ 命中且 fill_pv=False：直接用库，不续搜
-                  └─ 未命中：search()
+                  └─ 未命中：search() → engine._xiangqi
                            │
-                           ├─ 有 engine._xiangqi：Cython 原生核（当前实际路径）
-                           └─ 无扩展：search_python()（自动回退）
-                                    │
-                                    ├─ 迭代加深 + aspiration
-                                    ├─ Negamax + alpha-beta
-                                    ├─ TT / 空着剪枝 / LMR
-                                    ├─ 静态搜索与评估
-                                    └─ 返回最后一个完整深度的最佳着法
+                           ├─ 迭代加深 + aspiration
+                           ├─ Negamax + alpha-beta
+                           ├─ TT / 空着剪枝 / LMR
+                           ├─ 静态搜索与评估
+                           └─ 返回最后一个完整深度的最佳着法
                   │
                   ├─ extract_pv(fill=False)：只沿 TT 取已有主变
                   ├─ _move_payload()：中文记谱、战术解释、评分与坐标
@@ -761,17 +761,23 @@ ui/app.py（截图分析）  ui/play.py（人机对弈）
 
 后台线程只负责计算，Tk 控件仍在主线程更新。因此计算期间界面不至于因搜索递归直接卡死，但电脑要等结果入队后才会落子。
 
-### 12.3 难度、时间预算与实际深度的关系
+### 12.3 棋力、时间预算与实际深度的关系
 
-对弈页难度范围为 2～12，默认 7（native 加速后由 6 上调）。时间预算公式位于 `ui/play.py::_engine_worker`：
+对弈页和分析页的拉杆都是棋力，范围 2～12，默认 9，两边调用同一个 `strength_budget()`：
 
-| 设置深度 | 搜索时间预算 | 说明 |
-|---:|---:|---|
-| 2～4 | 2.5 秒 | 下限保护 |
-| 5 | 3.0 秒 | `1.2 × 2.5` |
-| 6 | 7.5 秒 | 旧默认档 |
-| 7 | 18.75 秒 | 当前默认值（native 后由 6 上调） |
-| 8～12 | 30 秒 | 达到封顶 |
+| 棋力 | 搜索深度 | 时间上限 |
+|---:|---:|---:|
+| 2 | 2 | 1 秒 |
+| 3 | 3 | 2 秒 |
+| 4 | 4 | 4 秒 |
+| 5 | 5 | 8 秒 |
+| 6 | 6 | 16 秒 |
+| 7 | 7 | 32 秒 |
+| 8 | 8 | 60 秒 |
+| 9 | 9 | 90 秒 |
+| 10 | 10 | 120 秒 |
+| 11 | 11 | 150 秒 |
+| 12 | 12 | 180 秒 |
 
 每一层开始前还有独立的“是否值得继续加深”判断：
 
@@ -802,7 +808,7 @@ if last_duration and elapsed + last_duration * 3.0 > time_limit:
 1. 重复局面检测，重复则按 0 分处理；
 2. 查询 2²⁰ 槽的定长置换表，满足深度和边界条件时直接复用；
 3. 判断是否被将军；
-4. 合适时做空着剪枝：深度至少 3，削减 2 层，深度至少 6 时削减 3 层；
+4. 合适时做空着剪枝：子数至少 13、深度至少 3，削减 2 层，深度至少 6 时削减 3 层；
 5. 生成并排序合法着法；
 6. 逐个 `apply → 递归 → undo`；
 7. 对靠后的安静着法执行 LMR，若减层搜索反而提高 alpha，再按原深度重搜；
@@ -816,12 +822,12 @@ if last_duration and elapsed + last_duration * 3.0 > time_limit:
 
 ```text
 TT 最佳着法
-  > 吃子（MVV-LVA + 轻量 SEE）
+  > 吃子（MVV-LVA）
   > 两个杀手着法
-  > 历史启发表
+  > 历史启发 + 安静着法先验（from-to，上限 64）
 ```
 
-开局阶段，车/马/炮深入对方底三行吃子会被降低排序分，其中炮额外降 60000，其他两者降 40000；另对「打兵」再降权（炮 −55000，马/车 −35000）。该规则只改变搜索顺序；对弈路径 `top_n=0` 不会在搜索结束后再用软偏好替换最佳着法。
+搜索是单线程。吃子不再按开局或吃兵降权，也不在排序时做静态交换。安静着法先验来自 `engine/models/quiet_prior.bin`，缺文件时为 0，不改变排序。最佳着法不会在搜索结束后被安静着法替换。
 
 #### D. 静态搜索与评估
 
@@ -833,10 +839,9 @@ TT 最佳着法
 
 所以界面显示深度 7 时，战术分支可能继续向下展开，实际节点数不只由“7 层”决定。
 
-静态评估由两部分组成：
+静态评估默认是价值网络：原生核在 `apply` / `undo` / 空着里增量更新红、黑两条累加器，叶子做 ReLU 和一层点积，再把位置分（网络分减不含将帅的子力）限制在 ±300，并加上行棋方一步能兑现的最大吃子收益。`value_net.bin` 缺失时才退回手写评估：`base_score`（子力 + PST）加上一次扫盘（开局出子、士象、控线、深入）。手写回退不加 ±300，也不再叠加这道吃子收益。
 
-1. `Board.base_score` 增量维护的子力、位置表和深入惩罚；
-2. 每次评估扫描棋盘补算的开局出子、士象防守、车炮控线等着法环境分。
+下面 12.6 的节点数是这两张权重接入之前的测量，只保留当时的速度量级。
 
 ### 12.5 时间主要花在哪里
 
@@ -855,7 +860,7 @@ TT 最佳着法
 
 ### 12.6 本机独立测量：Python 基线与 native 复测
 
-为隔离开局库影响，2026-11-18 在当前工作区直接调用 `search()`，使用当时对弈档参数 `time_limit=7.5, max_depth=6, top_n=0, fill_pv=False`（之后默认深度已上调为 7，预算约 18.75s），局面为红方炮二平五后轮到黑方。
+为隔离开局库影响，2026-11-18 在当前工作区直接调用 `search()`，使用当时对弈档参数 `time_limit=7.5, max_depth=6, top_n=0, fill_pv=False`，局面为红方炮二平五后轮到黑方。当时之后的界面预算已作废；现在两边都走 `strength_budget()`，见 12.3。
 
 编译扩展前的纯 Python 基线：
 
@@ -889,20 +894,22 @@ Native    0.030s   nodes=21,084   move=(64,65)   score=0
 加速约 92.9 倍，最佳着法与评分一致
 ```
 
+上面的 Python 行是 2026-11-18 双核并存时的测量。现在 `search()` 与 `test/bench_native.py` 只计原生核，扩展缺失时直接报错。
+
 这些结果说明：
 
-1. **设置深度 6 不等于一定完成深度 6**；纯 Python 基线因继续加深预估超预算而停在深度 5。
+1. **设置深度 6 不等于一定完成深度 6**；当时的纯 Python 基线因继续加深预估超预算而停在深度 5。
 2. **7.5 秒是预算而不是固定等待时间**；native 在本例完成深度 6 后便立即返回，没有继续等待到预算上限。
-3. 当前默认 native 路径已显著降低该样例的计算时间，同时保持固定深度对照中的最佳着法和评分一致。
+3. 原生核已显著降低该样例的计算时间。当时固定深度对照中，最佳着法和评分与 Python 核一致。
 
 ### 12.7 如何理解此前“一次约 10 秒”
 
-在纯 Python 路径下，深度 7 预算约 18.75 秒、深度 8（当前默认）封顶 30 秒，复杂中局可能接近或用满预算；此外还有以下非固定差额：
+纯 Python 搜索已经删除。当前默认棋力档是 9，时间上限 90 秒（棋力 8 为 60 秒，棋力 7 为 32 秒），对弈和自动监听相同。算完目标层就返回，复杂中局仍可能接近上限。此外还有以下非固定差额：
 
 - 每 512 个节点才检查一次时钟，超时后还要沿递归栈退出；
-- 搜索前的状态检查，以及搜索后的解释、PV 校验、坐标和记谱转换，发生在 `Searcher.start` 的纯搜索计时之外；
+- 搜索前的状态检查，以及搜索后的解释、PV 校验、坐标和记谱转换，发生在搜索计时之外；
 - 后台线程结果最多等待下一次 80ms UI 轮询；
-- 搜索进程与模拟器等其他进程同时运行时，CPU 调度会改变单位时间节点数和超时检测粒度对应的墙钟时间，纯 Python 路径尤其明显。
+- 搜索进程与模拟器等其他进程同时运行时，CPU 调度会改变单位时间节点数和超时检测粒度对应的墙钟时间。
 
 启用 native 后，上述默认深度样例已不再需要用完预算。**如果重启界面后仍稳定耗时约 10 秒，就不能继续笼统归因于搜索速度**，应记录以下阶段时间戳：
 
@@ -911,23 +918,23 @@ Native    0.030s   nodes=21,084   move=(64,65)   score=0
 → UI 收到结果时刻 → 电脑落子绘制完成时刻
 ```
 
-并与返回值 `decision["search"]` 中的 `time_ms / depth / nodes / book` 对照。`time_ms` 主要反映搜索会话，不等于玩家感受到的全部墙钟时间；更深难度或更复杂局面仍可能合法地使用更多预算。
+并与返回值 `decision["search"]` 中的 `time_ms / depth / nodes / book` 对照。`time_ms` 主要反映搜索会话，不等于玩家感受到的全部墙钟时间；更高棋力或更复杂局面仍可能合法地使用更多预算。
 
 ### 12.8 native 运行与后续调速注意事项
 
 - 当前扩展已编译，`native_available()` 和 `engine._xiangqi.native_available()` 均返回 `True`，默认 `search()` 自动进入原生核。
 - 已打开的 `ui/play.py` / `ui/app.py` 在编译前就完成了模块导入，需要**重启界面**才能加载新扩展。
 - `.pyd` 是本地构建产物且被 `.gitignore` 排除；更换机器、Python 版本或拉取全新代码目录后，需要重新执行 `python setup.py build_ext --inplace`。
-- 想直接缩短高难度的最长等待：降低对弈页难度，或调整 `ui/play.py` 的 `time_limit` 公式；深度 5 当前预算为 3 秒。
+- 想缩短等待：把棋力拉杆往左拉。棋力 6 的上限是 16 秒，棋力 5 是 8 秒。对弈和自动监听同一档。
 - 修改 Cython 源码后，应重新编译，并运行 `python test/bench_native.py --depth 4` 与 `python test/test_xiangqi_engine.py`，检查加速效果、结果一致性和规则回归。
 
 ---
 
 ## 13. 截图分析 · 自动监听（`ui/app.py`）
 
-按钮文案为「自动监听」/「停止监听」。与手动「打开图片 → 计算」共用同一套 `decide_position` / `annotate` 契约（`side=view_side`，我方先走，推演步数 ≈ 迭代深度，标注前两手）。
+按钮文案为「自动监听」/「停止监听」。与手动「打开图片 → 计算」共用同一套 `decide_position` / `annotate` 契约（`side=view_side`，我方先走，推演步数 ≈ 迭代深度，标注前三手，有则画）。
 
-识别流水线（固定格网 → 圆检吸附 → 格心 enrich → 兵种 CNN / 监听投票与一着迁移）见 [`docs/recognize-logic.md`](recognize-logic.md)；权重 `engine/models/piece_cls.pt`，无 torch 时回退模板 OCR。`annotate` 画兵种字与前两手，不画棋子外包黑框。
+识别流水线（按客户区选格网 → 圆检吸附 → 格心 enrich → 兵种 CNN / 监听投票与一着迁移）见 [`docs/recognize-logic.md`](recognize-logic.md)；权重 `engine/models/piece_cls.pt`，无 torch 时回退模板 OCR。`annotate` 画兵种字与前三手，不画棋子外包黑框。自动监听不播放落子音效。
 
 ### 13.1 启动条件
 
@@ -943,13 +950,13 @@ Native    0.030s   nodes=21,084   move=(64,65)   score=0
 ### 13.2 循环（`_auto_loop`）
 
 ```text
-约每秒一轮（计算中则 _computing 置位，循环 sleep 0.2s 不截图）
+每 0.5 秒一轮。计算中仍截图刷新；只有局面相对上次开搜有变化才另开搜索，并打断上一轮
   │
   ├─ _capture_window_client(hwnd)
   │     GetClientRect + ClientToScreen → ImageGrab 屏幕客户区
   │     （不用 PrintWindow：模拟器 DirectX 常黑屏）
   │
-  ├─ detect_board_fx(BGR)   # engine/fx_overlay.py
+  ├─ 墨迹检测默认关；打开后 detect_board_fx(BGR)   # engine/fx_overlay.py
   │     └─ dirty（墨云/吃/当头炮/将军等）→ 日志「特效遮挡」并跳过，不识别不落盘
   │
   ├─ analyze_array(BGR, path="<auto>")   # 内存识别
@@ -961,15 +968,15 @@ Native    0.030s   nodes=21,084   move=(64,65)   score=0
         ├─ 主线程先显示原图（不等搜索）
         ├─ 可选落盘 images/auto/auto_*.png（拉杆 N=0 默认不保存；>0 保留最近 N 张）
         ├─ _computing.set()，清空信息区，启动 _poll_result
-        └─ _auto_calc_worker(已有 Analysis, 当前深度)  # 计算不依赖落盘
+        └─ _auto_calc_worker(已有 Analysis, 当前棋力)  # 计算不依赖落盘
               ├─ decide_position(grid, side=view_side, view_side=view_side,
-              │                  time_limit=min(90,max(4,2.5·3^(d-4))),
-              │                  max_depth=d, top_n=0)   # 默认 fill_pv=True
+              │                  time_limit / max_depth = strength_budget(棋力),
+              │                  top_n=0)   # 默认 fill_pv=True
               ├─ annotate → queue
-              └─ finally: _computing.clear()  # 恢复截帧
+              └─ finally: _computing.clear()  # 本轮结束；截图循环并未停
 ```
 
-默认迭代深度 8。局面未变时只写一行状态日志，不重复搜索。特效检测命令行：`python test/detect_fx_overlay.py images/`。
+默认棋力档 9（`ui/prefs.py`，分析页与对弈页共用）。局面未变时只写一行状态日志，不重复搜索。行棋方判定默认开，对方行棋不搜。特效检测命令行：`python test/detect_fx_overlay.py images/`。
 
 ### 13.3 与手动「计算」的差异
 
@@ -979,7 +986,7 @@ Native    0.030s   nodes=21,084   move=(64,65)   score=0
 | 触发 | 用户点「计算」 | 首次有棋盘 / `grid_str` 变化 |
 | 预览 | 算完才换标注图 | 变化时先原图，算完再覆盖标注 |
 | 信息区 | `_write_info` 整页重写 | 触发前清空，状态行与结果 `_auto_append`（最多约 500 行） |
-| 并发 | `_busy` + 禁用计算钮 | `_computing` 暂停截帧；监听中禁用打开/计算 |
+| 并发 | `_busy` + 禁用计算钮 | 截图不暂停；局面再变则打断并另开搜索。监听中禁用打开/计算 |
 
 结果仍经 `queue.Queue`，主线程 `_poll_result`（约 80ms）取出后走 `_calc_done`；`_auto_running` 为真时走追加日志分支。
 

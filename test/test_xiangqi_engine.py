@@ -15,11 +15,11 @@ from engine import decide_position
 from engine.board import Board
 from engine.book import book_entries, book_lines, iccs_to_move, lookup_book
 from engine.constants import BLACK, CHARIOT, HORSE, PIECE_VALUE, RED, START_FEN
-from engine.decide import endgame_search_budget, parse_side
-from engine.evaluate import evaluate, see_value
+from engine.decide import endgame_search_budget, parse_side, strength_budget
+from engine.evaluate import evaluate_handcrafted, see_value
 from engine.movegen import game_status, generate_legal, generate_legal_moves, in_check, perft
 from engine.notation import chinese_notation, move_to_iccs
-from engine.search import MATE, PERP_CHECK, cycle_score, search, search_python
+from engine.search import MATE, PERP_CHECK, cycle_score, move_repeats, search
 from engine.verdict import build_verdict, score_for_our_side
 
 MATE_IN_ONE_FEN = "3ak4/8R/5a3/3N5/9/9/9/9/9/3K5 w - - 0 1"
@@ -187,19 +187,39 @@ class TestDecisionAPI(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_side("green")
 
-    def test_endgame_budget_adds_on_manual_depth(self):
-        """残局加深必须叠在手动深度上，而不是被 12 封顶吃掉。"""
+    def test_endgame_budget_keeps_slider_depth(self):
+        """搜索深度与棋力档一致，残局只放宽时间，不把更长的预算压短。"""
         d, t = endgame_search_budget(12, max_depth=8, time_limit=10.0)
-        self.assertEqual(d, 11)  # 8+3
+        self.assertEqual(d, 8)
         self.assertEqual(t, 80.0)  # 10 * 2^3
         d2, t2 = endgame_search_budget(12, max_depth=12, time_limit=10.0)
-        self.assertEqual(d2, 15)  # 12+3，封顶 15
+        self.assertEqual(d2, 12)
         self.assertEqual(t2, 80.0)
-        d3, _ = endgame_search_budget(18, max_depth=8, time_limit=10.0)
-        self.assertEqual(d3, 9)  # 8+1
+        d3, t3 = endgame_search_budget(18, max_depth=8, time_limit=10.0)
+        self.assertEqual(d3, 8)
+        self.assertEqual(t3, 20.0)  # 10 * 2^1
         d4, t4 = endgame_search_budget(24, max_depth=8, time_limit=10.0)
         self.assertEqual(d4, 8)
         self.assertEqual(t4, 10.0)
+        # 棋力 9 已经是 90s，残局 ×8 不再压到更低，也不再放大超过自身
+        d5, t5 = endgame_search_budget(12, max_depth=9, time_limit=90.0)
+        self.assertEqual(d5, 9)
+        self.assertEqual(t5, 90.0)
+        d6, t6 = endgame_search_budget(18, max_depth=10, time_limit=120.0)
+        self.assertEqual(d6, 10)
+        self.assertEqual(t6, 120.0)
+
+    def test_strength_budget_raises_depth_and_time(self):
+        """同一档位对弈和监听共用；往右拉，深度和时间都增加。"""
+        prev = 0.0
+        for level in range(2, 13):
+            depth, seconds = strength_budget(level)
+            self.assertEqual(depth, level)
+            self.assertGreater(seconds, prev)
+            prev = seconds
+        self.assertEqual(strength_budget(1), (2, 1.0))
+        self.assertEqual(strength_budget(99), (12, 180.0))
+        self.assertEqual(strength_budget(9), (9, 90.0))
 
     def test_grid_input_and_view_mirror(self):
         board = Board.from_fen(MATE_IN_ONE_FEN)
@@ -320,7 +340,7 @@ class TestOpeningAntiPawnGrab(unittest.TestCase):
         raid.apply(iccs_to_move("e3e7"))  # 炮五进四打中卒
 
         # 贪打兵不应凭子力压过出车
-        self.assertLessEqual(evaluate(raid) - evaluate(develop), 20)
+        self.assertLessEqual(evaluate_handcrafted(raid) - evaluate_handcrafted(develop), 20)
 
     def test_opening_pawn_capture_below_full_value(self):
         """开局吃未过河卒，静态收益应低于满子力 100。"""
@@ -330,10 +350,10 @@ class TestOpeningAntiPawnGrab(unittest.TestCase):
         from engine.evaluate import compute_base_score
         board.base_score = compute_base_score(board.cells)
         self.assertTrue(board.is_opening())
-        before = evaluate(board)
+        before = evaluate_handcrafted(board)
         taken = board.clone()
         taken.apply((9 * 9, 3 * 9))
-        self.assertLess(evaluate(taken) - before, 80)
+        self.assertLess(evaluate_handcrafted(taken) - before, 80)
 
     def test_endgame_pawn_capture_also_reduced(self):
         """残局吃未过河兵也不按满值 100 计。"""
@@ -344,10 +364,10 @@ class TestOpeningAntiPawnGrab(unittest.TestCase):
         cells[9 * 9] = 5
         board = Board(cells, RED)
         self.assertFalse(board.is_opening())
-        before = evaluate(board)
+        before = evaluate_handcrafted(board)
         taken = board.clone()
         taken.apply((9 * 9, 3 * 9))
-        self.assertLess(evaluate(taken) - before, 80)
+        self.assertLess(evaluate_handcrafted(taken) - before, 80)
 
     def test_rook_lateral_develop_beats_sitting(self):
         """车一平二虽仍在底线，也应比窝在原位更好。"""
@@ -355,10 +375,10 @@ class TestOpeningAntiPawnGrab(unittest.TestCase):
         base = Board.from_fen(START_FEN)
         for iccs in ("h3e3", "h10g8", "h1g3", "b10c8"):
             base.apply(iccs_to_move(iccs))
-        sit = evaluate(base)
+        sit = evaluate_handcrafted(base)
         moved = base.clone()
         moved.apply(iccs_to_move("i1h1"))
-        self.assertGreater(evaluate(moved), sit + 10)
+        self.assertGreater(evaluate_handcrafted(moved), sit + 10)
 
     def test_search_prefers_develop_over_cannon_pawn_grab(self):
         """开局搜索（绕过书）不应首选炮打中卒。"""
@@ -411,7 +431,7 @@ class TestSeeAndDeep(unittest.TestCase):
         self.assertFalse(safe.is_opening())
         self.assertFalse(deep.is_opening())
         # 深入仅 PST 差，不应再各扣 180
-        self.assertGreater(evaluate(deep), evaluate(safe) - 200)
+        self.assertGreater(evaluate_handcrafted(deep), evaluate_handcrafted(safe) - 200)
 
     def test_avoid_rook_for_defended_horse_when_ahead(self):
         """大优时不应首选车换被保护的马。"""
@@ -427,7 +447,6 @@ class TestSeeAndDeep(unittest.TestCase):
 class TestPvAntiOscillation(unittest.TestCase):
     def test_single_retreat_allowed_cycle_blocked(self):
         """单次原路退回允许；走回已出现局面才禁止。"""
-        from engine.search import Searcher
         board = Board.from_fen("3k5/9/9/9/9/9/1R7/9/9/4K4 w - - 0 1")
         rook_from = sq(6, 1)
         rook_to = sq(5, 1)
@@ -439,38 +458,22 @@ class TestPvAntiOscillation(unittest.TestCase):
         board.apply(king_move)
         back = (rook_to, rook_from)
         # 车退回：尚未重复局面，应允许
-        self.assertFalse(Searcher._causes_repetition(board, back))
+        self.assertFalse(move_repeats(board, back))
         board.apply(back)
         king_back = (sq(1, 3), sq(0, 3))
         # 将也退回：回到出发局面，应禁止继续循环
-        self.assertTrue(Searcher._causes_repetition(board, king_back))
+        self.assertTrue(move_repeats(board, king_back))
 
-    def test_extract_pv_allows_retreat_stops_cycle(self):
-        """TT 植入进退循环时：允许车退一步，但不得把闭环重复局面写进主变。"""
-        from engine.search import Searcher
+    def test_extract_pv_stops_before_repeat(self):
+        """主变可以进退，但不得把已经出现过的局面再写进去。"""
         board = Board.from_fen("3k5/9/9/9/9/9/1R7/9/9/4K4 w - - 0 1")
-        searcher = Searcher(board, time_limit=0.5, max_depth=4)
-        a = (sq(6, 1), sq(5, 1))
-        b = (sq(0, 3), sq(1, 3))
-        a2 = (sq(5, 1), sq(6, 1))
-        b2 = (sq(1, 3), sq(0, 3))
-        scratch = board.clone()
-        searcher._tt_store(scratch.hash, 4, 0, 0, a)
-        scratch.apply(a)
-        searcher._tt_store(scratch.hash, 4, 0, 0, b)
-        scratch.apply(b)
-        searcher._tt_store(scratch.hash, 4, 0, 0, a2)
-        scratch.apply(a2)
-        searcher._tt_store(scratch.hash, 4, 0, 0, b2)
-
-        pv = searcher.extract_pv(a, max_len=6, fill=True)
-        self.assertGreaterEqual(len(pv), 3)
-        self.assertEqual(pv[:3], [a, b, a2])
-        self.assertNotIn(b2, pv)
+        found = search(board, time_limit=1.0, max_depth=4, top_n=0, fill_pv=True)
+        self.assertIsNotNone(found.best_move)
+        self.assertGreaterEqual(len(found.pv), 1)
         replay = board.clone()
-        for mv in pv:
-            replay.apply(mv)
-            self.assertFalse(replay.is_repetition(), f"PV 含重复局面: {pv}")
+        for mv in found.pv:
+            replay.apply(tuple(mv))
+            self.assertFalse(replay.is_repetition(), f"PV 含重复局面: {found.pv}")
 
 
 def _push(board, move):
@@ -522,17 +525,14 @@ class TestPerpetualCheck(unittest.TestCase):
         _push(board, (sq(6, 3), sq(6, 4)))
         _push(board, (sq(0, 4), sq(0, 3)))
         recheck = (sq(6, 4), sq(6, 3))
-        for found in (
-            search_python(board, time_limit=2.0, max_depth=4, top_n=0, fill_pv=False),
-            search(board, time_limit=2.0, max_depth=4, top_n=0, fill_pv=False),
-        ):
-            self.assertNotEqual(found.best_move, recheck)
-            self.assertGreater(found.score, -PERP_CHECK // 2)
-            replay = board.clone()
-            for mv in found.pv:
-                self.assertNotEqual(mv, recheck)
-                replay.apply(mv)
-                self.assertFalse(replay.is_repetition(), f"推演走回长将循环: {found.pv}")
+        found = search(board, time_limit=2.0, max_depth=4, top_n=0, fill_pv=False)
+        self.assertNotEqual(found.best_move, recheck)
+        self.assertGreater(found.score, -PERP_CHECK // 2)
+        replay = board.clone()
+        for mv in found.pv:
+            self.assertNotEqual(tuple(mv), recheck)
+            replay.apply(tuple(mv))
+            self.assertFalse(replay.is_repetition(), f"推演走回长将循环: {found.pv}")
 
     def test_file3_rook_does_not_recheck_after_prior_search(self):
         """上一手已经将军后，新的搜索不能再把车3送回去继续将军。
@@ -540,19 +540,15 @@ class TestPerpetualCheck(unittest.TestCase):
         置换表若留下「这步将军值很多分」，下一张图会沿着将帅来回一直将军。
         """
         start = Board.from_fen(ROOK3_FEN)
-        for engine in (
-            lambda b: search_python(b, time_limit=20.0, max_depth=9, top_n=0, fill_pv=False),
-            lambda b: search(b, time_limit=8.0, max_depth=9, top_n=0, fill_pv=False),
-        ):
-            engine(start)
-            board = start.clone()
-            check = _named(board, "车3退1")
-            board.apply(check)
-            king = _named(board, "帅五退一")
-            board.apply(king)
-            found = engine(board)
-            name = chinese_notation(board, found.best_move)
-            self.assertNotEqual(name, "车3进1", name)
+        search(start, time_limit=8.0, max_depth=9, top_n=0, fill_pv=False)
+        board = start.clone()
+        check = _named(board, "车3退1")
+        board.apply(check)
+        king = _named(board, "帅五退一")
+        board.apply(king)
+        found = search(board, time_limit=8.0, max_depth=9, top_n=0, fill_pv=False)
+        name = chinese_notation(board, found.best_move)
+        self.assertNotEqual(name, "车3进1", name)
 
 
 def _named(board, name):

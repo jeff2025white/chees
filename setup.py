@@ -22,8 +22,7 @@ extensions = [
         "engine._xiangqi",
         sources=[str(EXT_DIR / "_xiangqi.pyx")],
         include_dirs=[str(EXT_DIR)],
-        extra_compile_args=["/O2", "/openmp"] if _WIN else ["-O3", "-fopenmp"],
-        extra_link_args=[] if _WIN else ["-fopenmp"],
+        extra_compile_args=["/O2"] if _WIN else ["-O3"],
     )
 ]
 

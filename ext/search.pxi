@@ -1,31 +1,5 @@
 # Alpha-beta search with TT, null move, LMR, aspiration, quiescence.
-# 深度够时，根着法分到多个核；置换表按槽加锁。
-
-from libc.stdlib cimport malloc, free
-from cython.parallel cimport prange
-cimport openmp
-
-cdef extern from *:
-    """
-    #ifdef _MSC_VER
-    #include <intrin.h>
-    static void tt_acquire(volatile long* lock) {
-        while (_InterlockedCompareExchange(lock, 1, 0) != 0) {}
-    }
-    static void tt_release(volatile long* lock) {
-        _InterlockedExchange(lock, 0);
-    }
-    #else
-    static void tt_acquire(volatile long* lock) {
-        while (!__sync_bool_compare_and_swap(lock, 0, 1)) {}
-    }
-    static void tt_release(volatile long* lock) {
-        __sync_lock_release(lock);
-    }
-    #endif
-    """
-    void tt_acquire(long* lock) nogil
-    void tt_release(long* lock) nogil
+# 单线程。置换表不加锁。
 
 cdef enum:
     MATE_SCORE = 100000
@@ -52,8 +26,8 @@ cdef int TT_AGE[1048576]
 
 cdef int SEARCH_GEN = 0
 cdef int TT_EPOCH = 0
-cdef long TT_SPIN[1024]
-cdef int ROOT_THREADS_CAP = 12
+cdef int NULL_MIN_PIECES = 13
+cdef int QUIET_PRIOR[8100]
 
 
 cdef struct Searcher:
@@ -70,7 +44,6 @@ cdef struct Searcher:
     int history[8100]
     int root_tt_frm
     int root_tt_to
-    int root_threads
 
 
 cdef inline double now_sec():
@@ -86,7 +59,6 @@ cdef void searcher_reset(Searcher* s, CBoard* b, int max_depth) noexcept nogil:
     s.aborted = False
     s.root_tt_frm = -1
     s.root_tt_to = -1
-    s.root_threads = 1
     for i in range(MAX_PLY):
         s.killers_frm[i][0] = -1
         s.killers_to[i][0] = -1
@@ -135,18 +107,14 @@ cdef void tt_new_search():
 cdef inline bint tt_probe(unsigned long long key, int* depth, int* score, int* flag,
                           int* frm, int* to) noexcept nogil:
     cdef int i = <int>(key & TT_MASK)
-    cdef int lane = i & 1023
-    cdef bint hit = False
-    tt_acquire(&TT_SPIN[lane])
     if TT_AGE[i] == TT_EPOCH and TT_KEY[i] == key and TT_DEPTH[i] >= 0:
         depth[0] = TT_DEPTH[i]
         score[0] = TT_SCORE[i]
         flag[0] = TT_FLAG[i]
         frm[0] = TT_FROM[i]
         to[0] = TT_TO[i]
-        hit = True
-    tt_release(&TT_SPIN[lane])
-    return hit
+        return True
+    return False
 
 
 cdef inline int perp_magnitude(int ply) noexcept nogil:
@@ -203,26 +171,21 @@ cdef int cycle_score(CBoard* b, int ply) noexcept nogil:
 cdef inline void tt_store(unsigned long long key, int depth, int score, int flag,
                           int frm, int to) noexcept nogil:
     cdef int i = <int>(key & TT_MASK)
-    cdef int lane = i & 1023
-    tt_acquire(&TT_SPIN[lane])
-    if not (TT_AGE[i] == TT_EPOCH and TT_KEY[i] == key and TT_DEPTH[i] > depth):
-        TT_KEY[i] = key
-        TT_DEPTH[i] = depth
-        TT_SCORE[i] = score
-        TT_FLAG[i] = flag
-        TT_FROM[i] = frm
-        TT_TO[i] = to
-        TT_AGE[i] = TT_EPOCH
-    tt_release(&TT_SPIN[lane])
+    if TT_AGE[i] == TT_EPOCH and TT_KEY[i] == key and TT_DEPTH[i] > depth:
+        return
+    TT_KEY[i] = key
+    TT_DEPTH[i] = depth
+    TT_SCORE[i] = score
+    TT_FLAG[i] = flag
+    TT_FROM[i] = frm
+    TT_TO[i] = to
+    TT_AGE[i] = TT_EPOCH
 
 
 cdef void order_moves(Searcher* s, int* frms, int* tos, int n, int ply,
                       int tt_frm, int tt_to) noexcept nogil:
     cdef int scores[MAX_MOVES]
     cdef int i, j, victim, attacker_ptype, sc, best_i, tmp
-    cdef bint is_open = board_is_opening(&s.board)
-    cdef int turn = s.board.turn
-    cdef int to_row
 
     for i in range(n):
         victim = s.board.cells[tos[i]]
@@ -232,30 +195,13 @@ cdef void order_moves(Searcher* s, int* frms, int* tos, int n, int ply,
             attacker_ptype = s.board.cells[frms[i]] & 7
             sc = (100000
                   + PIECE_VAL[victim & 7] * 10
-                  - PIECE_VAL[attacker_ptype]
-                  + (see_value(&s.board, frms[i], tos[i]) >> 2))
-            to_row = tos[i] // 9
-            if is_open and (attacker_ptype == CANNON or attacker_ptype == HORSE
-                            or attacker_ptype == CHARIOT):
-                if (turn == RED and to_row <= 2) or (turn == BLACK and to_row >= 7):
-                    if attacker_ptype == CANNON:
-                        sc -= 60000
-                    else:
-                        sc -= 40000
-            # 全程压低车马炮吃兵的排序，残局也不把贪兵放在车炮前面
-            if ((victim & 7) == PAWN
-                    and (attacker_ptype == CANNON or attacker_ptype == HORSE
-                         or attacker_ptype == CHARIOT)):
-                if is_open:
-                    sc -= 55000 if attacker_ptype == CANNON else 35000
-                else:
-                    sc -= 30000 if attacker_ptype == CANNON else 20000
+                  - PIECE_VAL[attacker_ptype])
         elif ply < MAX_PLY and frms[i] == s.killers_frm[ply][0] and tos[i] == s.killers_to[ply][0]:
             sc = 90000
         elif ply < MAX_PLY and frms[i] == s.killers_frm[ply][1] and tos[i] == s.killers_to[ply][1]:
             sc = 89000
         else:
-            sc = s.history[frms[i] * 90 + tos[i]]
+            sc = s.history[frms[i] * 90 + tos[i]] + QUIET_PRIOR[frms[i] * 90 + tos[i]]
         scores[i] = sc
 
     # selection sort descending
@@ -326,7 +272,7 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     cdef unsigned long long key
     cdef bint checked
     cdef int R, alpha_orig, n, i, is_capture, reduction, score, best, best_frm, best_to, flag
-    cdef int stand, margin, quiet_n, lmp_limit
+    cdef int stand, quiet_n, lmp_limit
     cdef bint futile, is_tt, gives_check
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
 
@@ -361,24 +307,19 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
 
     # 根以下才剪。吃子、将军、置换表着法不剪。
     futile = False
-    if ply > 0 and not checked and depth <= 4 and beta < MATE_SCORE - 1000:
+    if ply > 0 and not checked and depth <= 2 and beta < MATE_SCORE - 1000:
         stand = evaluate_board(&s.board)
         if s.board.turn == BLACK:
             stand = -stand
         if depth == 1:
-            margin = 300
-        elif depth == 2:
-            margin = 550
-        elif depth == 3:
-            margin = 900
+            stand += 300
         else:
-            margin = 1400
-        if stand - margin >= beta:
-            return beta
-        if depth <= 2 and stand + margin <= alpha:
+            stand += 550
+        if stand <= alpha:
             futile = True
 
     if (allow_null and depth >= 3 and ply > 0 and not checked
+            and s.board.piece_count >= NULL_MIN_PIECES
             and beta < INF_SCORE // 2 and alpha > -INF_SCORE // 2):
         R = 3 if depth >= 6 else 2
         board_apply_null(&s.board)
@@ -463,143 +404,6 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     return best
 
 
-cdef bint root_search_parallel(Searcher* s, int depth, int alpha, int beta,
-                               int* frms, int* tos, int n,
-                               int* out_frm, int* out_to, int* out_score,
-                               int* rfrms, int* rtos, int* rscores, int* rexact,
-                               int* rn) noexcept nogil:
-    """第 1 手定窗口，其余手零窗口分到多核，失败高的再单核重搜。"""
-    cdef int procs, nthreads, i, score, prev_alpha, alpha_now
-    cdef int best_score, best_frm, best_to
-    cdef Searcher* pool
-    cdef int* par_score
-    cdef int* par_ok
-
-    procs = openmp.omp_get_num_procs()
-    nthreads = procs if procs < ROOT_THREADS_CAP else ROOT_THREADS_CAP
-    if nthreads > n - 1:
-        nthreads = n - 1
-    if nthreads < 2:
-        return False
-
-    pool = <Searcher*>malloc(n * sizeof(Searcher))
-    par_score = <int*>malloc(n * sizeof(int))
-    par_ok = <int*>malloc(n * sizeof(int))
-    if pool == NULL or par_score == NULL or par_ok == NULL:
-        if pool != NULL:
-            free(pool)
-        if par_score != NULL:
-            free(par_score)
-        if par_ok != NULL:
-            free(par_ok)
-        return False
-
-    s.root_threads = nthreads
-    prev_alpha = alpha
-    board_apply(&s.board, frms[0], tos[0])
-    score = -negamax(s, depth - 1, -beta, -alpha, 1, True)
-    board_undo(&s.board)
-    if s.aborted:
-        out_frm[0] = frms[0]
-        out_to[0] = tos[0]
-        out_score[0] = score
-        rfrms[0] = frms[0]
-        rtos[0] = tos[0]
-        rscores[0] = score
-        rexact[0] = 0
-        rn[0] = 1
-        free(pool)
-        free(par_score)
-        free(par_ok)
-        return True
-
-    best_score = score
-    best_frm = frms[0]
-    best_to = tos[0]
-    rfrms[0] = frms[0]
-    rtos[0] = tos[0]
-    rscores[0] = score
-    rexact[0] = 1 if score > prev_alpha else 0
-    rn[0] = 1
-    if score >= beta:
-        out_frm[0] = best_frm
-        out_to[0] = best_to
-        out_score[0] = best_score
-        s.root_tt_frm = best_frm
-        s.root_tt_to = best_to
-        free(pool)
-        free(par_score)
-        free(par_ok)
-        return True
-    alpha_now = alpha
-    if score > alpha_now:
-        alpha_now = score
-        s.root_tt_frm = best_frm
-        s.root_tt_to = best_to
-
-    if alpha_now <= -INF_SCORE // 2:
-        free(pool)
-        free(par_score)
-        free(par_ok)
-        s.root_threads = 1
-        return False
-
-    for i in prange(1, n, num_threads=nthreads, schedule='dynamic'):
-        searcher_reset(&pool[i], &s.board, s.max_depth)
-        pool[i].time_limit = s.time_limit
-        pool[i].deadline = s.deadline
-        pool[i].start = s.start
-        pool[i].cancel_gen = s.cancel_gen
-        board_apply(&pool[i].board, frms[i], tos[i])
-        par_score[i] = -negamax(&pool[i], depth - 1, -(alpha_now + 1), -alpha_now, 1, True)
-        par_ok[i] = 0 if pool[i].aborted else 1
-
-    for i in range(1, n):
-        s.nodes += pool[i].nodes
-        if not par_ok[i]:
-            s.aborted = True
-    if SEARCH_GEN != s.cancel_gen:
-        s.aborted = True
-    if not s.aborted:
-        for i in range(1, n):
-            if par_score[i] <= alpha_now:
-                rfrms[rn[0]] = frms[i]
-                rtos[rn[0]] = tos[i]
-                rscores[rn[0]] = par_score[i]
-                rexact[rn[0]] = 0
-                rn[0] += 1
-                continue
-            prev_alpha = alpha_now
-            board_apply(&s.board, frms[i], tos[i])
-            score = -negamax(s, depth - 1, -beta, -alpha_now, 1, True)
-            board_undo(&s.board)
-            if s.aborted:
-                break
-            rfrms[rn[0]] = frms[i]
-            rtos[rn[0]] = tos[i]
-            rscores[rn[0]] = score
-            rexact[rn[0]] = 1 if score > prev_alpha else 0
-            rn[0] += 1
-            if score > best_score:
-                best_score = score
-                best_frm = frms[i]
-                best_to = tos[i]
-                s.root_tt_frm = best_frm
-                s.root_tt_to = best_to
-            if score > alpha_now:
-                alpha_now = score
-                if alpha_now >= beta:
-                    break
-
-    out_frm[0] = best_frm
-    out_to[0] = best_to
-    out_score[0] = best_score
-    free(pool)
-    free(par_score)
-    free(par_ok)
-    return True
-
-
 cdef int root_search(Searcher* s, int depth, int alpha, int beta,
                      int* out_frm, int* out_to, int* out_score,
                      int* rfrms, int* rtos, int* rscores, int* rexact, int* rn) noexcept nogil:
@@ -618,12 +422,6 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
 
     order_moves(s, frms, tos, n, 0, s.root_tt_frm, s.root_tt_to)
     rn[0] = 0
-    if depth >= 4 and n >= 6 and root_search_parallel(
-            s, depth, alpha, beta, frms, tos, n,
-            out_frm, out_to, out_score, rfrms, rtos, rscores, rexact, rn):
-        return 1
-    rn[0] = 0
-    s.root_threads = 1
     for i in range(n):
         prev_alpha = alpha
         board_apply(&s.board, frms[i], tos[i])

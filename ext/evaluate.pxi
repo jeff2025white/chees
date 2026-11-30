@@ -1,9 +1,66 @@
 # Static evaluation (red perspective) + SEE helper.
 
 
+cdef int material_cp(CBoard* b) noexcept nogil:
+    """红方视角子力，不含将帅。与 engine/value_net.py 的 material_cp 相同。"""
+    cdef int sq, p, ptype, score
+    score = 0
+    for sq in range(SQUARES):
+        p = b.cells[sq]
+        if p == EMPTY:
+            continue
+        ptype = p & 7
+        if ptype == KING:
+            continue
+        if p < 8:
+            score += PIECE_VAL[ptype]
+        else:
+            score -= PIECE_VAL[ptype]
+    return score
+
+
+cdef int anchor_net(int net, int material) noexcept nogil:
+    """与 value_net.anchor_net 相同。NET_POS_CAP = 300。"""
+    cdef int gap = net - material
+    if gap > 300:
+        gap = 300
+    elif gap < -300:
+        gap = -300
+    return material + gap
+
+
+cdef int threat_delta(CBoard* b) noexcept nogil:
+    """与 engine/evaluate.py 的 threat_delta 相同。"""
+    cdef int frms[MAX_MOVES], tos[MAX_MOVES]
+    cdef int n, i, frm, to, victim, attacker, gain, best
+    best = 0
+    n = generate_captures(b, b.turn, False, False, frms, tos)
+    for i in range(n):
+        frm = frms[i]
+        to = tos[i]
+        victim = b.cells[to]
+        if victim == EMPTY or (victim & 7) == KING:
+            continue
+        attacker = b.cells[frm]
+        gain = PIECE_VAL[victim & 7]
+        board_apply(b, frm, to)
+        if is_attacked(b, to, b.turn, False):
+            gain -= PIECE_VAL[attacker & 7]
+        board_undo(b)
+        if gain > best:
+            best = gain
+    if best <= 0:
+        return 0
+    if b.turn == BLACK:
+        return -best
+    return best
+
+
 cdef int evaluate_board(CBoard* b) noexcept nogil:
     cdef int* cells = b.cells
     cdef int score = b.base_score
+    if VALUE_READY:
+        return anchor_net(value_score(b.value_red, b.value_black), material_cp(b)) + threat_delta(b)
     cdef bint opening = board_is_opening(b)
     cdef int red_a = 0, red_e = 0, black_a = 0, black_e = 0, devel = 0
     cdef int file_red_ch[9], file_red_ca[9], file_black_ch[9], file_black_ca[9]

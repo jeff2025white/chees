@@ -28,8 +28,11 @@ def iccs_to_sq(text: str, start: int = 0):
 
 
 def iccs_to_move(iccs: str):
-    """ICCS 着法字符串 -> (from_sq, to_sq)，如 'h3e3' / 'i9i10'。"""
-    text = iccs.strip().lower()
+    """ICCS 着法字符串 -> (from_sq, to_sq)，如 'h3e3' / 'i9i10' / 'h3-e3'。
+
+    行号是 1–10（红方底线为 1）。CGLemon 棋谱的 0–9 行号要先换算，不能直接传入。
+    """
+    text = iccs.strip().lower().replace("-", "")
     frm, i = iccs_to_sq(text, 0)
     to, _ = iccs_to_sq(text, i)
     return (frm, to)

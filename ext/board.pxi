@@ -33,6 +33,8 @@ cdef struct CBoard:
     int kings[2]
     int piece_count
     int base_score
+    float value_red[128]
+    float value_black[128]
     int undo_len
     int hash_len
     UndoEntry undo_stack[MAX_UNDO]
@@ -50,6 +52,18 @@ cdef inline int piece_base_term(int piece, int sq) noexcept nogil:
     return -(PIECE_VAL[ptype] + PST_FLAT_ARR[ptype][MIRROR_ARR[sq]])
 
 
+cdef inline void value_touch(CBoard* b, int piece, int sq, int sign) noexcept nogil:
+    value_place(b.value_red, piece, sq, 0, sign)
+    value_place(b.value_black, piece, sq, 1, sign)
+
+
+cdef inline void value_tempo(CBoard* b, int turn, int sign) noexcept nogil:
+    if turn == 0:
+        value_accum(b.value_red, VALUE_SIDE, sign)
+    else:
+        value_accum(b.value_black, VALUE_SIDE, sign)
+
+
 cdef inline void board_init_from_cells(CBoard* b, int* cells, int turn) noexcept nogil:
     cdef int sq, piece
     cdef unsigned long long h
@@ -61,6 +75,8 @@ cdef inline void board_init_from_cells(CBoard* b, int* cells, int turn) noexcept
     b.kings[1] = -1
     b.piece_count = 0
     b.base_score = 0
+    value_clear(b.value_red)
+    value_clear(b.value_black)
     h = 0
     for sq in range(SQUARES):
         piece = b.cells[sq]
@@ -70,6 +86,10 @@ cdef inline void board_init_from_cells(CBoard* b, int* cells, int turn) noexcept
             if (piece & 7) == KING:
                 b.kings[piece >> 3] = sq
             h ^= ZOBRIST[piece][sq]
+            if VALUE_READY:
+                value_touch(b, piece, sq, 1)
+    if VALUE_READY:
+        value_tempo(b, turn, 1)
     if turn == BLACK:
         h ^= ZOBRIST_SIDE
     b.hash_stack[0] = h
@@ -92,14 +112,22 @@ cdef inline int board_apply(CBoard* b, int frm, int to) noexcept nogil:
         h ^= ZOBRIST[captured][to]
         b.base_score -= piece_base_term(captured, to)
         b.piece_count -= 1
+        if VALUE_READY:
+            value_touch(b, captured, to, -1)
     h ^= ZOBRIST_SIDE
     b.base_score -= piece_base_term(piece, frm)
     b.base_score += piece_base_term(piece, to)
+    if VALUE_READY:
+        value_touch(b, piece, frm, -1)
+        value_touch(b, piece, to, 1)
+        value_tempo(b, b.turn, -1)
     b.cells[frm] = EMPTY
     b.cells[to] = piece
     if (piece & 7) == KING:
         b.kings[piece >> 3] = to
     b.turn = 1 - b.turn
+    if VALUE_READY:
+        value_tempo(b, b.turn, 1)
     b.undo_stack[b.undo_len].frm = frm
     b.undo_stack[b.undo_len].to = to
     b.undo_stack[b.undo_len].captured = captured
@@ -114,7 +142,11 @@ cdef inline int board_apply(CBoard* b, int frm, int to) noexcept nogil:
 
 cdef inline void board_apply_null(CBoard* b) noexcept nogil:
     cdef unsigned long long h = board_hash(b) ^ ZOBRIST_SIDE
+    if VALUE_READY:
+        value_tempo(b, b.turn, -1)
     b.turn = 1 - b.turn
+    if VALUE_READY:
+        value_tempo(b, b.turn, 1)
     b.undo_stack[b.undo_len].frm = -1
     b.undo_stack[b.undo_len].to = -1
     b.undo_stack[b.undo_len].captured = 0
@@ -133,7 +165,11 @@ cdef inline void board_undo(CBoard* b) noexcept nogil:
     u = &b.undo_stack[b.undo_len]
     b.hash_len -= 1
     if u.is_null:
+        if VALUE_READY:
+            value_tempo(b, b.turn, -1)
         b.turn = 1 - b.turn
+        if VALUE_READY:
+            value_tempo(b, b.turn, 1)
         return
     frm = u.frm
     to = u.to
@@ -141,6 +177,12 @@ cdef inline void board_undo(CBoard* b) noexcept nogil:
     piece = b.cells[to]
     b.base_score -= piece_base_term(piece, to)
     b.base_score += piece_base_term(piece, frm)
+    if VALUE_READY:
+        value_tempo(b, b.turn, -1)
+        value_touch(b, piece, to, -1)
+        value_touch(b, piece, frm, 1)
+        if captured:
+            value_touch(b, captured, to, 1)
     if captured:
         b.base_score += piece_base_term(captured, to)
         b.piece_count += 1
@@ -149,6 +191,8 @@ cdef inline void board_undo(CBoard* b) noexcept nogil:
     if (piece & 7) == KING:
         b.kings[piece >> 3] = frm
     b.turn = 1 - b.turn
+    if VALUE_READY:
+        value_tempo(b, b.turn, 1)
 
 
 cdef inline void board_stamp_check(CBoard* b, bint gave) noexcept nogil:
@@ -182,6 +226,9 @@ cdef inline void board_clone(CBoard* dst, CBoard* src) noexcept nogil:
     dst.kings[1] = src.kings[1]
     dst.piece_count = src.piece_count
     dst.base_score = src.base_score
+    for i in range(128):
+        dst.value_red[i] = src.value_red[i]
+        dst.value_black[i] = src.value_black[i]
     dst.undo_len = src.undo_len
     dst.hash_len = src.hash_len
     for i in range(src.hash_len):

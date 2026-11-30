@@ -1,11 +1,8 @@
-"""局面评估：子力价值 + 位置分（分兵种位置表）+ 开局深入惩罚。
+"""局面评估。
 
-评分以红方视角计算（正数表示红方占优），搜索中按行棋方取正负。
-单位：厘兵。车 1200、炮 650，高于马。各阶段都压低吃兵收益，避免 5 分钟棋局里贪兵。
-
-evaluate() 单次扫盘融合子力/PST/出子/将帅安全/控线；
-开局时额外叠加深入惩罚（残局不扣，避免压制攻将）。
-Board.base_score 只维护子力+PST 增量。
+价值网络装入时，evaluate() 返回网络的红方视角厘兵，不再扫盘。
+未装入时走手写评估：子力 + 位置分，开局另加出子和深入项。
+搜索中黑方行棋会把分数取负。
 """
 
 from .constants import (
@@ -221,8 +218,8 @@ def _pawn_phase(opening: bool):
     return _PAWN_OPENING if opening else _PAWN_LATER
 
 
-def evaluate(board) -> int:
-    """返回红方视角的静态评分（厘兵）。
+def evaluate_handcrafted(board) -> int:
+    """手写静态分（红方视角，厘兵）。价值网络未装入时使用。
 
     优先使用 Board.base_score（子力+PST 增量），单次扫盘补算出子/将帅/控线；
     仅开局叠加深入惩罚。开局、中局、残局都把兵卒从满值里扣回一截。
@@ -348,6 +345,44 @@ def evaluate(board) -> int:
     return score
 
 
+def threat_delta(board) -> int:
+    """行棋方一步吃子里，兑完仍赚的最大子力。红方视角，黑走则为负。
+
+    吃子后落点若能被对方吃回，收益改成被吃子减攻击子。将帅不计入。
+    只记这一手能兑现的最大一笔，不把盘上所有受攻子加在一起。
+    """
+    from .movegen import generate_captures, is_attacked
+
+    color = board.turn
+    best = 0
+    for frm, to in generate_captures(board, color):
+        victim = board.cells[to]
+        if not victim or (victim & 7) == KING:
+            continue
+        attacker = board.cells[frm]
+        gain = PIECE_VALUE[victim & 7]
+        board.apply((frm, to))
+        try:
+            if is_attacked(board, to, board.turn, king_face=False):
+                gain -= PIECE_VALUE[attacker & 7]
+        finally:
+            board.undo()
+        if gain > best:
+            best = gain
+    if best <= 0:
+        return 0
+    return best if color == RED else -best
+
+
+def evaluate(board) -> int:
+    """红方视角的静态分。价值网络可用时用网络，否则用手写评估。"""
+    from .value_net import active, score_position
+
+    if active():
+        return score_position(board.cells, board.turn) + threat_delta(board)
+    return evaluate_handcrafted(board)
+
+
 def evaluate_for(board, color: int) -> int:
     """返回指定方视角的评分。"""
     score = evaluate(board)
@@ -357,7 +392,7 @@ def evaluate_for(board, color: int) -> int:
 def see_value(board, move) -> int:
     """一层静态交换：吃子收益；若落点可被对方吃回则扣满攻击子价值。
 
-    用于吃子排序；不展开完整 SEE 树。
+    一层交换估值，供测试和诊断。搜索排序不再调用它。
     """
     from .movegen import is_attacked
 

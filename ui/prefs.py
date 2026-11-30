@@ -1,4 +1,4 @@
-"""界面偏好：本地 JSON 记忆（深度等），下次启动恢复。"""
+"""界面偏好：本地 JSON 记忆（棋力档等），下次启动恢复。"""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def save_prefs(**updates) -> None:
 
 
 def get_depth(default: int = _DEFAULT_DEPTH) -> int:
-    """上次记忆的迭代深度；无则用 default。"""
+    """上次记忆的棋力档（2–12）；无则用 default。仍存在 depth 键。"""
     data = load_prefs()
     if "depth" in data:
         return _clamp_depth(data["depth"])
@@ -54,7 +54,7 @@ def get_depth(default: int = _DEFAULT_DEPTH) -> int:
 
 
 def set_depth(depth: int) -> None:
-    """保存迭代深度（分析页 / 对弈页共用）。"""
+    """保存棋力档（分析页 / 对弈页共用）。"""
     save_prefs(depth=_clamp_depth(depth))
 
 

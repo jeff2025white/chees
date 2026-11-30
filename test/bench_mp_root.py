@@ -37,24 +37,19 @@ def _init_worker(fen, depth):
 
 
 def _search_root_move(payload):
-    """worker 任务：搜索单个根着法，返回 (着法, 分数, 节点数)。
+    """worker 任务：用原生核对走完这一步后的局面做全窗口搜索。
 
-    payload = (move, alpha)：alpha=-INF 时是全窗口（精确分）；
-    否则是 (alpha, +INF) 窗口，分数 <= alpha 表示该着法不够好（上界）。
-    每个根着法在自己的进程内做 1..depth 浅层迭代预热置换表。
+    payload = (move, alpha)。alpha 只为兼容旧的切分入口，原生核没有单独的窗口参数。
+    返回 (着法, 对方分数取负, 节点数)。
     """
-    from engine.search import INF, Searcher
+    from engine.search import search
 
-    move, alpha = payload
+    move, _alpha = payload
     board = _W["board"].clone()
     board.apply(move)
-    depth = _W["depth"]
-    searcher = Searcher(board, time_limit=1e9, max_depth=depth)
-    score = -INF
-    for d in range(1, depth + 1):
-        # 父窗口 (alpha, +INF) 对应子局面窗口 (-INF, -alpha)
-        score = -searcher.negamax(d - 1, -INF, -alpha, 1)
-    return move, score, searcher.nodes
+    depth = max(1, _W["depth"] - 1)
+    out = search(board, time_limit=1e9, max_depth=depth, top_n=0, fill_pv=False)
+    return move, -out.score, out.nodes
 
 
 def build_board(grid_str, view_side):
@@ -70,22 +65,10 @@ def build_board(grid_str, view_side):
     return board
 
 
-def _clear_tt():
-    """清空模块级置换表，避免上一次测量污染节点数。"""
-    import importlib
-
-    S = importlib.import_module("engine.search")
-
-    for lst, val in zip((S._TT_KEY, S._TT_DEPTH, S._TT_SCORE,
-                         S._TT_FLAG, S._TT_MOVE), (0, -1, 0, 0, None)):
-        lst[:] = [val] * S.TT_SIZE
-
-
 def run_sequential(board, depth):
     """单进程基线：完整迭代加深 + 根节点 alpha-beta。"""
     from engine.search import search
 
-    _clear_tt()
     t0 = time.perf_counter()
     outcome = search(board.clone(), time_limit=1e9, max_depth=depth,
                      top_n=0, fill_pv=False)
@@ -105,7 +88,7 @@ def run_parallel(fen, moves, depth, workers, mode):
     返回 (最佳着法, 分数, 节点总数, 搜索耗时, 启动耗时)。
     """
     from engine.board import Board
-    from engine.search import INF, Searcher, search
+    from engine.search import INF, search
 
     ctx = mp.get_context("spawn")
     t0 = time.perf_counter()
@@ -119,7 +102,6 @@ def run_parallel(fen, moves, depth, workers, mode):
         t1 = time.perf_counter()
         if mode == "asp":
             # 浅层估分：与顺序搜索的 1..depth 迭代加深同源，不算额外作弊
-            _clear_tt()
             t_sh = time.perf_counter()
             shallow = search(Board.from_fen(fen), time_limit=1e9,
                              max_depth=max(1, depth - 2), top_n=0,
@@ -178,7 +160,7 @@ def main():
     from engine.movegen import generate_legal
     from engine.notation import chinese_notation
     from engine.recognize import analyze_image
-    from engine.search import Searcher
+    from engine._xiangqi import order_legal
 
     worker_counts = [] if args.seq_only else [
         int(x) for x in args.workers.split(",") if x.strip()]
@@ -208,8 +190,8 @@ def main():
         print(f"  单进程   {seq_time:6.2f}s  {seq_nodes:>9,d} 节点  最优 {seq_text} "
               f"({seq_score:+d})")
 
-        # 用引擎自身的排序策略决定波次顺序，尽量让好着法先进波次 1
-        ordered = Searcher(board.clone(), 1e9, args.depth)._order_moves(moves, 0)
+        # 用原生核的排序决定波次顺序，尽量让好着法先进波次 1
+        ordered = [tuple(mv) for mv in order_legal(board.cells, board.turn)]
         for mode in modes:
             for w in worker_counts:
                 par_move, par_score, par_nodes, par_time, startup, est = run_parallel(

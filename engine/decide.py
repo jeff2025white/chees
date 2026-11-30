@@ -23,16 +23,41 @@ from .verdict import build_verdict
 
 SIDE_NAMES = {RED: "red", BLACK: "black"}
 
-# 残局自动加深：在手动深度之上加层；封顶 = 滑条上限 12 + 最大加成 3
-_ENDGAME_DEPTH_CAP = 15
+# 残局只放宽时间，搜索深度与界面棋力档一致
 _ENDGAME_TIME_CAP = 90.0
+
+# 下标是棋力档。深度等于档位；时间是允许算到这一层的上限，算完即停。
+# 对弈和自动监听共用，同一档棋力相同。
+_STRENGTH_SECONDS = {
+    2: 1.0,
+    3: 2.0,
+    4: 4.0,
+    5: 8.0,
+    6: 16.0,
+    7: 32.0,
+    8: 60.0,
+    9: 90.0,
+    10: 120.0,
+    11: 150.0,
+    12: 180.0,
+}
+
+
+def strength_budget(level: int):
+    """界面棋力档。返回 (深度, 时间秒)。深度等于档位，两界面同一套时间。"""
+    try:
+        depth = int(level)
+    except (TypeError, ValueError):
+        depth = 9
+    depth = max(2, min(12, depth))
+    return depth, _STRENGTH_SECONDS[depth]
 
 
 def endgame_search_budget(piece_count: int, max_depth: int, time_limit: float):
-    """按子数在手动 max_depth 上加深度；时间按 2^加成放大。
+    """深度原样返回。子数少时把时间按 2^档放大。
 
-    加成始终加在传入深度上（≤20 → +1，≤16 → +2，≤12 → +3），
-    再与封顶 15、时间封顶 90s 取小。
+    ≤20 → ×2，≤16 → ×4，≤12 → ×8。
+    放大后不超过 90s。棋力档已经更长时，不再把预算压短。
     """
     if piece_count <= 12:
         bonus = 3
@@ -42,9 +67,9 @@ def endgame_search_budget(piece_count: int, max_depth: int, time_limit: float):
         bonus = 1
     else:
         return max_depth, time_limit
-    new_depth = min(_ENDGAME_DEPTH_CAP, max_depth + bonus)
-    new_time = min(_ENDGAME_TIME_CAP, time_limit * (2.0 ** bonus))
-    return new_depth, new_time
+    scaled = time_limit * (2.0 ** bonus)
+    new_time = min(max(_ENDGAME_TIME_CAP, time_limit), scaled)
+    return max_depth, new_time
 
 
 def is_start_position(board) -> bool:
@@ -228,8 +253,10 @@ def decide_position(
     to_move = board.turn
     our_side = view_side
 
+    slider_depth = max_depth
     max_depth, time_limit = endgame_search_budget(
         board.piece_count, max_depth, time_limit)
+    depth_bonus = max_depth - slider_depth
 
     status, legal = game_status(board, to_move)
     base = {
@@ -265,7 +292,19 @@ def decide_position(
             "best_move": None,
             "alternatives": [],
             "pv": {"iccs": [], "chinese": [], "sides": [], "scores": [], "steps": []},
-            "search": {"depth": 0, "nodes": 0, "time_ms": 0, "book": False},
+            "search": {
+                "depth": 0,
+                "depth_request": slider_depth,
+                "depth_bonus": depth_bonus,
+                "depth_target": max_depth,
+                "stop": "done",
+                "depth_ms": [],
+                "nodes": 0,
+                "time_ms": 0,
+                "time_limit": time_limit,
+                "book": False,
+                "threads": 1,
+            },
             "message": message,
         })
         return base
@@ -356,8 +395,14 @@ def decide_position(
         "pv": _pv_payload(board, outcome.pv, view_side),
         "search": {
             "depth": outcome.depth,
+            "depth_request": slider_depth,
+            "depth_bonus": depth_bonus,
+            "depth_target": max_depth,
+            "stop": "book" if from_book else getattr(outcome, "stop", "done"),
+            "depth_ms": list(getattr(outcome, "depth_ms", None) or []),
             "nodes": outcome.nodes,
             "time_ms": outcome.elapsed_ms,
+            "time_limit": time_limit,
             "score_cp": outcome.score,
             "mate_in": outcome.mate_in,
             "book": from_book,

@@ -6,14 +6,14 @@
 布局（左右）：
     ┌──────────────────────────────┬──────────────────┐
     │                              │  中国象棋对弈     │
-    │         可点击棋盘            │  难度（搜索深度） │
+    │         可点击棋盘            │  棋力             │
     │                              │  [====○====]     │
     │                              │                  │
     ├──────────────────────────────┤                  │
     │  状态：红方行棋 / 电脑思考中  │                  │
     └──────────────────────────────┴──────────────────┘
 
-人（红，下方）先走；电脑执黑。右侧难度拉杆对应引擎迭代深度。
+人（红，下方）先走；电脑执黑。右侧拉杆是棋力，与截图分析共用同一档。
 """
 
 import atexit
@@ -35,8 +35,10 @@ if _ROOT not in sys.path:
 PLAY_LOCK = os.path.join(_ROOT, ".play_session.lock")
 
 from engine import decide_position
+from engine.decide import strength_budget
 from engine.board import Board
 from ui.prefs import get_depth, set_depth
+from ui.sound import play_move_sound
 from engine.constants import (
     BLACK,
     COLS,
@@ -79,7 +81,7 @@ def _fonts(root=None):
     fam = _FONT_FAMILY
     return (fam, 10), (fam, 10, "bold"), (fam, 13, "bold"), fam
 
-WINDOW_W, WINDOW_H = 1064, 768
+WINDOW_W, WINDOW_H = 1500, 1500
 
 # 棋盘绘制
 BOARD_BG = "#c9a46a"
@@ -96,6 +98,19 @@ LAST_BLUE = "#42a5f5"     # 上一步高亮蓝；与棋盘底色混合模拟半�
 def _hex_rgb(color: str):
     c = color.lstrip("#")
     return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _piece_label_px(family: str, diameter: float) -> int:
+    """棋子上单个字的像素字号。宽和高都不超过棋子直径。"""
+    import tkinter.font as tkfont
+    limit = max(1, int(diameter))
+    size = max(1, int(diameter * 0.72))
+    while size > 1:
+        font = tkfont.Font(family=family, size=-size, weight="bold")
+        if font.measure("车") <= limit and font.metrics("linespace") <= limit:
+            return size
+        size -= 1
+    return 1
 
 
 def _blend(fg: str, bg: str, alpha: float) -> str:
@@ -244,7 +259,7 @@ class PlayApp:
         depth_box = tk.Frame(right, bg=PANEL)
         depth_box.pack(fill="x", padx=16, pady=(6, 0))
         _depth0 = get_depth()
-        self.lbl_depth = tk.Label(depth_box, text=f"难度：{_depth0}（深度 {_depth0} 层）",
+        self.lbl_depth = tk.Label(depth_box, text=f"棋力：{_depth0}",
                                   bg=PANEL, fg=FG, font=ui_font, anchor="w")
         self.lbl_depth.pack(fill="x")
 
@@ -258,7 +273,7 @@ class PlayApp:
         )
         self.scale_depth.pack(fill="x")
 
-        tk.Label(depth_box, text="浅 ←　　　　　　→ 深", bg=PANEL, fg="#8a93a8",
+        tk.Label(depth_box, text="低 ←　　　　　　→ 高", bg=PANEL, fg="#8a93a8",
                  font=(fam, 9), anchor="center").pack(fill="x", pady=(2, 0))
 
     @staticmethod
@@ -280,7 +295,7 @@ class PlayApp:
 
     def _on_depth_change(self, *_args):
         d = self.depth_var.get()
-        self.lbl_depth.configure(text=f"难度：{d}（深度 {d} 层）")
+        self.lbl_depth.configure(text=f"棋力：{d}")
         set_depth(d)
 
     def _set_status(self, text):
@@ -412,8 +427,8 @@ class PlayApp:
 
         # 棋子
         piece_r = cell * 0.38
-        font_size = max(14, int(cell * 0.42))
-        piece_font = (fam, font_size, "bold")
+        font_size = _piece_label_px(fam, piece_r * 2)
+        piece_font = (fam, -font_size, "bold")
         for sq, piece in enumerate(self.board.cells):
             if not piece:
                 continue
@@ -494,6 +509,7 @@ class PlayApp:
         self.last_move = move
         self._clear_selection()
         self._draw_board()
+        play_move_sound()
 
         status, _ = game_status(self.board)
         if status in ("checkmate", "stalemate"):
@@ -517,8 +533,7 @@ class PlayApp:
 
     def _engine_worker(self, fen, max_depth):
         try:
-            # 对弈要快响应：比截图分析更短的时间预算（深度 6 ≈ 4–8s）
-            time_limit = min(30.0, max(2.5, 1.2 * (2.5 ** (max_depth - 4))))
+            max_depth, time_limit = strength_budget(max_depth)
             decision = decide_position(
                 fen=fen,
                 side="black",
@@ -571,6 +586,7 @@ class PlayApp:
         self.board.apply(move)
         self.last_move = move
         self._draw_board()
+        play_move_sound()
 
         status, _ = game_status(self.board)
         if status in ("checkmate", "stalemate"):

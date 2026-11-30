@@ -25,15 +25,18 @@ from .constants import FEN_TO_PIECE, PIECE_NAMES
 # 基准分辨率（历史手机截图 720×1280；ROI 比例仍相对此）
 _REF_W = 720.0
 _REF_H = 1280.0
-# 格网标定分辨率 = 雷电重开后的默认客户区（images/auto 2026-11-21 实测）
-# 截图宽高与此不符时，UI 应提醒并建议调回该尺寸或重测 _BOARD_*
-BOARD_CALIB_W = 722
-BOARD_CALIB_H = 1225
-# 棋盘相对布局：同上批 722×1225 对局图、棋子圆心联合拟合中位数
-# 随图宽高缩放；换皮/换默认分辨率后需重测
-_BOARD_ROW0_ABS = 0.25820             # 首格中心 Y / 图高
-_BOARD_COL0_ABS = 0.07191             # 首格中心 X / 图宽
-_BOARD_CELL_W = 0.09689               # 格宽 / 图宽
+# (宽, 高) -> (首格中心 Y/图高, 首格中心 X/图宽, 格宽/图宽)
+# 精确尺寸命中才换用对应一套。两套都保留。
+# 782×1332：2026-11-30，images/ 根目录命中≥20 的 174 张，圆心拟合中位数。
+# 722×1225：2026-11-30 17:40 客户区两张，命中 29，圆心残差中位 2.5px。
+_BOARD_CALIBS = {
+    (782, 1332): (0.25454, 0.07344, 0.09779),
+    (722, 1225): (0.25800, 0.07248, 0.09683),
+}
+# 兼容旧引用：未标明尺寸时按 782 那一套
+BOARD_CALIB_W = 782
+BOARD_CALIB_H = 1332
+_BOARD_ROW0_ABS, _BOARD_COL0_ABS, _BOARD_CELL_W = _BOARD_CALIBS[(BOARD_CALIB_W, BOARD_CALIB_H)]
 _CELL_RATIO = _BOARD_CELL_W           # 兼容旧引用
 _ROI_Y0 = 101.0 / _REF_H
 _ROI_Y1 = 1264.0 / _REF_H
@@ -41,41 +44,58 @@ _TOP_UI = 0.075                       # 顶部 UI 屏蔽比例（头像/比分�
 _BOTTOM_UI = 0.92                     # 底部 UI 屏蔽比例（按钮区）
 
 
-def format_size_mismatch(width, height):
-    """截图尺寸与标定不符时返回提醒行列表，否则返回空列表。
+def known_board_size(width, height) -> bool:
+    """该客户区是否已有单独的格网标定。"""
+    return (int(width), int(height)) in _BOARD_CALIBS
 
-    供日志栏提示：比例缩放不能保证棋盘边距一致，易导致格网偏移。
-    """
+
+def board_ratios(full_w, full_h):
+    """按截图像素尺寸取格网比例。未标定尺寸用纵横比最接近的一套。"""
+    key = (int(round(float(full_w))), int(round(float(full_h))))
+    found = _BOARD_CALIBS.get(key)
+    if found is not None:
+        return found
+    if full_w <= 0 or full_h <= 0:
+        return _BOARD_CALIBS[(BOARD_CALIB_W, BOARD_CALIB_H)]
+    ar = float(full_w) / float(full_h)
+    best = None
+    for (cw, ch), ratios in _BOARD_CALIBS.items():
+        gap = abs(ar - cw / ch)
+        if best is None or gap < best[0]:
+            best = (gap, ratios)
+    return best[1]
+
+
+def format_size_mismatch(width, height):
+    """截图尺寸不在已标定客户区时返回提醒行，否则返回空列表。"""
     w, h = int(width), int(height)
-    if w == BOARD_CALIB_W and h == BOARD_CALIB_H:
+    if (w, h) in _BOARD_CALIBS:
         return []
+    known = "、".join(f"{cw}×{ch}" for cw, ch in _BOARD_CALIBS)
     lines = [
-        f"提醒 · 截图尺寸 {w}×{h} ≠ 标定 {BOARD_CALIB_W}×{BOARD_CALIB_H}"
-        f"（雷电默认客户区），棋盘定位可能不准",
+        f"提醒 · 截图尺寸 {w}×{h} 不在已标定客户区（{known}），棋盘定位可能不准",
     ]
     if w > 0 and h > 0:
         ar = w / h
-        calib_ar = BOARD_CALIB_W / BOARD_CALIB_H
-        scale = (w / BOARD_CALIB_W + h / BOARD_CALIB_H) / 2.0
-        if abs(ar - calib_ar) <= 0.02 and abs(scale - 1.0) >= 0.02:
+        nearest = min(
+            _BOARD_CALIBS,
+            key=lambda wh: abs(ar - wh[0] / wh[1]),
+        )
+        cw, ch = nearest
+        scale = (w / cw + h / ch) / 2.0
+        if abs(ar - cw / ch) <= 0.02 and abs(scale - 1.0) >= 0.02:
             pct = abs(1.0 - scale) * 100.0
             bigger = "放大" if scale > 1.0 else "缩小"
             lines.append(
-                f"原因 · 客户区相对标定整体{bigger}约 {pct:.0f}%"
+                f"原因 · 相对已标定的 {cw}×{ch} 整体{bigger}约 {pct:.0f}%"
                 f"（纵横比仍接近）"
             )
-        elif abs(ar - calib_ar) > 0.02:
+        elif abs(ar - cw / ch) > 0.02:
             lines.append(
-                f"原因 · 纵横比 {ar:.3f} 与标定 {calib_ar:.3f} 差较大"
+                f"原因 · 纵横比 {ar:.3f} 与 {cw}×{ch} 的 {cw / ch:.3f} 差较大"
             )
     lines.append(
-        f"建议 · ① 保持雷电客户区为 {BOARD_CALIB_W}×{BOARD_CALIB_H}"
-        f"（重开后的默认尺寸；勿拖改窗口）"
-    )
-    lines.append(
-        "建议 · ② 若长期改用其它分辨率：用新尺寸对局样张重测 "
-        "engine/recognize.py 的 _BOARD_ROW0_ABS / _BOARD_COL0_ABS / _BOARD_CELL_W"
-        f"，并把 BOARD_CALIB_W/H 改成新尺寸"
+        f"建议 · 把雷电客户区调回 {known} 之一，不要拖成第三种尺寸"
     )
     return lines
 
@@ -253,10 +273,11 @@ def _score_grid(pieces, row0, col0, cell, tol):
 
 
 def fixed_board_grid(full_w, full_h, crop_y0=0):
-    """按标定比例得到 crop 坐标系下的 (row0, col0, cell)。"""
-    cell = _BOARD_CELL_W * float(full_w)
-    col0 = _BOARD_COL0_ABS * float(full_w)
-    row0 = _BOARD_ROW0_ABS * float(full_h) - float(crop_y0)
+    """按该尺寸的标定比例得到 crop 坐标系下的 (row0, col0, cell)。"""
+    row_r, col_r, cell_r = board_ratios(full_w, full_h)
+    cell = cell_r * float(full_w)
+    col0 = col_r * float(full_w)
+    row0 = row_r * float(full_h) - float(crop_y0)
     return float(row0), float(col0), float(cell)
 
 
@@ -275,8 +296,8 @@ def _infer_full_size(crop, crop_y0):
 def find_grid(crop, pieces=None, full_w=None, full_h=None, crop_y0=0):
     """定位 10×9 网格。
 
-    棋盘在截图中的相对位置固定：用 ``_BOARD_*`` 比例直接算格网，
-    随 ``full_w/full_h`` 缩放。若传入 ``pieces``（连通域中心），再做原点微调。
+    棋盘相对位置按截图像素尺寸从 ``_BOARD_CALIBS`` 取一套，
+    再随 ``full_w/full_h`` 缩放。若传入 ``pieces``（连通域中心），再做原点微调。
 
     主识别路径不再依赖棋子聚类；``pieces`` 仅用于可选 refine / 诊断打分。
     """
