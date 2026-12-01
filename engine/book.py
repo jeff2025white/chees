@@ -1,13 +1,23 @@
-"""开局库：经典主线前 3–5 回合，避免浅层搜索在开局乱走。
+"""开局库：短谱，避免浅层搜索在开局乱走。
 
 着法用 ICCS（红方视角）。命中后 decide 第 1 手用库；
 分析路径再对后续局面续搜，补满推演序列。
+
+`book_openings.json` 由 tools/build_opening_book.py 写成：对局里的常见短谱，
+经固定深度搜索，比首选差过一马（400 厘兵）的着丢掉。没有这个文件时用下面三条经典主线。
 """
+
+import json
+import os
 
 from .board import Board
 from .constants import BLACK, COLS, START_FEN
 from .movegen import generate_legal
 from .notation import move_to_iccs
+
+# 候选着比搜索首选差过这么多厘兵才丢掉。400 是一马。
+BLUNDER_MARGIN_CP = 400
+_OPENINGS_PATH = os.path.join(os.path.dirname(__file__), "book_openings.json")
 
 
 def iccs_to_sq(text: str, start: int = 0):
@@ -89,6 +99,12 @@ _START_ALTS_BLACK = [
 ]
 
 
+def exceeds_blunder_margin(best_cp: int, candidate_cp: int,
+                           margin: int = BLUNDER_MARGIN_CP) -> bool:
+    """候选着比搜索首选差过 margin 厘兵时返回 True。差一档整（等于 margin）仍保留。"""
+    return best_cp - candidate_cp > margin
+
+
 def _add_entry(book: dict, key: str, iccs: str, weight: int) -> None:
     """向局面登记着法；同着法保留更高权重，不同着法并存。"""
     move = iccs_to_move(iccs)
@@ -101,10 +117,14 @@ def _add_entry(book: dict, key: str, iccs: str, weight: int) -> None:
     entries.append((move, weight, iccs))
 
 
-def _ingest_line(book: dict, start_fen: str, iccs_list, weight: int, name: str) -> None:
-    """从起始局面按序列走子，逐步登记下一手。"""
+def _ingest_line(book: dict, start_fen: str, moves, name: str) -> None:
+    """从起始局面按序列走子，逐步登记下一手。
+
+    moves 是 [(iccs, weight), ...]。同一局面同一着保留更高权重。
+    """
     board = Board.from_fen(start_fen)
-    for ply, iccs in enumerate(iccs_list):
+    for ply, item in enumerate(moves):
+        iccs, weight = item
         key = _pos_key(board.to_fen())
         move = iccs_to_move(iccs)
         legal = generate_legal(board)
@@ -112,7 +132,7 @@ def _ingest_line(book: dict, start_fen: str, iccs_list, weight: int, name: str) 
             raise ValueError(
                 f"开局库非法着法: 线={name!r} ply={ply} iccs={iccs!r} fen={board.to_fen()}"
             )
-        _add_entry(book, key, iccs, weight)
+        _add_entry(book, key, iccs, int(weight))
         board.apply(move)
 
 
@@ -122,20 +142,52 @@ def _black_start_fen() -> str:
     return board.to_fen()
 
 
+def _fallback_lines():
+    """没有 book_openings.json 时的三条经典主线。每步共用该线的权重。"""
+    lines = []
+    for name, seq, weight in _LINES:
+        lines.append((name, [(iccs, weight) for iccs in seq]))
+    return lines
+
+
+def _load_opening_lines():
+    """读取过滤后的短谱。文件不存在时返回 None，改走经典主线。"""
+    if not os.path.isfile(_OPENINGS_PATH):
+        return None
+    with open(_OPENINGS_PATH, encoding="utf-8") as handle:
+        data = json.load(handle)
+    lines = []
+    for item in data["lines"]:
+        moves = [(str(iccs), int(weight)) for iccs, weight in item["moves"]]
+        if not moves:
+            continue
+        lines.append((str(item["name"]), moves))
+    if not lines:
+        raise ValueError(f"开局库文件没有谱: {_OPENINGS_PATH}")
+    return lines
+
+
+def _active_lines():
+    loaded = _load_opening_lines()
+    if loaded is not None:
+        return loaded, [], []
+    return _fallback_lines(), list(_START_ALTS_RED), list(_START_ALTS_BLACK)
+
+
 def _build_book():
     book = {}
-    # 红先主线
-    for name, seq, weight in _LINES:
-        _ingest_line(book, START_FEN, seq, weight, name)
-    for iccs, weight in _START_ALTS_RED:
+    lines, alts_red, alts_black = _active_lines()
+    for name, moves in lines:
+        _ingest_line(book, START_FEN, moves, name)
+    for iccs, weight in alts_red:
         _add_entry(book, _pos_key(START_FEN), iccs, weight)
 
     # 黑先（截图分析：我方在下先走）：主线上下镜像
     black_fen = _black_start_fen()
-    for name, seq, weight in _LINES:
-        mirrored = [_mirror_iccs(iccs) for iccs in seq]
-        _ingest_line(book, black_fen, mirrored, weight, f"{name}(黑先)")
-    for iccs, weight in _START_ALTS_BLACK:
+    for name, moves in lines:
+        mirrored = [(_mirror_iccs(iccs), weight) for iccs, weight in moves]
+        _ingest_line(book, black_fen, mirrored, f"{name}(黑先)")
+    for iccs, weight in alts_black:
         _add_entry(book, _pos_key(black_fen), iccs, weight)
 
     # 稳定排序：权重降序，便于 book_entries / 调试
@@ -177,5 +229,9 @@ def book_entries(board):
 
 
 def book_lines():
-    """返回主线定义副本，供测试与调试。"""
-    return [(name, list(seq), weight) for name, seq, weight in _LINES]
+    """返回当前装入的红先谱副本：(名称, ICCS 列表, 第 1 手权重)。"""
+    lines, _alts_red, _alts_black = _active_lines()
+    copied = []
+    for name, moves in lines:
+        copied.append((name, [iccs for iccs, _weight in moves], int(moves[0][1])))
+    return copied

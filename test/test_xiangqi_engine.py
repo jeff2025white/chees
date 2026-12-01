@@ -13,7 +13,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from engine import decide_position
 from engine.board import Board
-from engine.book import book_entries, book_lines, iccs_to_move, lookup_book
+from engine.book import (
+    book_entries,
+    book_lines,
+    exceeds_blunder_margin,
+    iccs_to_move,
+    lookup_book,
+)
 from engine.constants import BLACK, CHARIOT, HORSE, PIECE_VALUE, RED, START_FEN
 from engine.decide import endgame_search_budget, parse_side, strength_budget
 from engine.evaluate import evaluate_handcrafted, see_value
@@ -240,25 +246,53 @@ class TestDecisionAPI(unittest.TestCase):
 
 
 class TestOpeningBook(unittest.TestCase):
-    def test_principal_lines_stay_in_book(self):
-        """沿 3 条主线逐步走子：每步着法都在库中；权重最高主线逐步等于 lookup。"""
+    def test_blunder_margin_is_one_horse(self):
+        """差过 400 厘兵才丢；正好差一马仍保留。"""
+        self.assertFalse(exceeds_blunder_margin(400, 0))
+        self.assertTrue(exceeds_blunder_margin(401, 0))
+        self.assertFalse(exceeds_blunder_margin(80, 80))
+        self.assertTrue(exceeds_blunder_margin(1000, 500))
+
+    def test_stored_lines_stay_in_book(self):
+        """每条装入的谱，沿途每一步都在库里，且着法合法。"""
         lines = book_lines()
-        top_weight = max(w for _n, _s, w in lines)
-        for name, seq, weight in lines:
+        self.assertTrue(lines)
+        for name, seq, _weight in lines:
             board = Board.from_fen(START_FEN)
             for ply, iccs in enumerate(seq):
                 entries = book_entries(board)
                 self.assertTrue(entries, f"{name} ply={ply} 应在开局库")
                 entry_iccs = {e[2] for e in entries}
                 self.assertIn(iccs, entry_iccs, f"{name} ply={ply}")
-                if weight == top_weight:
-                    hit = lookup_book(board)
-                    self.assertEqual(hit[2], iccs, f"{name} ply={ply} 主线应优先")
-                    result = decide_position(fen=board.to_fen(), time_limit=0.05,
-                                             max_depth=1, fill_pv=False)
-                    self.assertTrue(result["search"]["book"], f"{name} ply={ply}")
-                    self.assertEqual(result["best_move"]["iccs"], iccs)
+                self.assertIn(iccs_to_move(iccs), generate_legal(board))
                 board.apply(iccs_to_move(iccs))
+
+    def test_lookup_is_what_decide_plays(self):
+        """库命中时决定的第 1 手就是 lookup，并沿这条谱走若干步。"""
+        board = Board.from_fen(START_FEN)
+        played = 0
+        for _ply in range(8):
+            hit = lookup_book(board)
+            if hit is None:
+                break
+            result = decide_position(fen=board.to_fen(), time_limit=0.05,
+                                     max_depth=1, fill_pv=False)
+            self.assertTrue(result["search"]["book"])
+            self.assertEqual(result["best_move"]["iccs"], hit[2])
+            board.apply(hit[0])
+            played += 1
+        self.assertGreater(played, 0)
+
+    def test_black_start_mirrors_red_book_move(self):
+        """黑先起手是红先库着的上下镜像。"""
+        red = lookup_book(Board.from_fen(START_FEN))
+        black_board = Board.from_fen(START_FEN)
+        black_board.turn = BLACK
+        black = lookup_book(black_board)
+        self.assertIsNotNone(red)
+        self.assertIsNotNone(black)
+        frm, to = red[0]
+        self.assertEqual(black[0], ((9 - frm // 9) * 9 + frm % 9, (9 - to // 9) * 9 + to % 9))
 
     def test_deviation_leaves_book(self):
         """故意偏一手后应脱谱。"""

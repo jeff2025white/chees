@@ -18,6 +18,7 @@ from engine.value_net import (
     load_file,
     material_cp,
     pack_weights,
+    raw_net_cp,
     score_from_parts,
     score_position,
     unpack_weights,
@@ -101,6 +102,23 @@ class TestValueNet(unittest.TestCase):
         board.apply_null()
         native = eval_line(start.cells, RED, moves)
         self.assertEqual(native, evaluate(board))
+
+    def test_cap_recommendation_rules(self):
+        from tools.measure_value_cap import recommend
+
+        self.assertEqual(recommend(0.01, 0, 0.0, 0.0), "close-rare")
+        self.assertEqual(recommend(0.20, 50, 0.9, 0.4), "close-sample")
+        self.assertEqual(recommend(0.20, 400, 0.51, 0.50), "close-no-signal")
+        self.assertEqual(recommend(0.20, 400, 0.60, 0.50), "relabel")
+
+    def test_raw_net_clamps_to_score(self):
+        """夹紧前的网络分经过 anchor 之后等于搜索用的叶子分。"""
+        load_file()
+        board = Board.from_fen(START_FEN)
+        raw = raw_net_cp(board.cells, board.turn)
+        mat = material_cp(board.cells)
+        self.assertEqual(score_position(board.cells, board.turn), anchor_net(raw, mat))
+        self.assertLessEqual(abs(score_position(board.cells, board.turn) - mat), NET_POS_CAP)
 
     def test_lost_rook_for_cannon_stays_negative(self):
         """丢车换炮不能被网络评成红方优势。车九平八留下的三路车即此局面。"""

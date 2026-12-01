@@ -118,8 +118,8 @@ def anchor_net(net: int, material: int) -> int:
     return material + gap
 
 
-def score_from_parts(embed, out_w, out_b, cells, turn: int) -> int:
-    """用给定权重对局面打分。与原生核同一公式。"""
+def _raw_from_parts(embed, out_w, out_b, cells, turn: int) -> int:
+    """夹紧前的网络分。搜索叶子用的是 anchor_net 之后的数。"""
     red = _accumulate(embed, cells, False)
     black = _accumulate(embed, cells, True)
     tempo = red if turn != BLACK else black
@@ -127,7 +127,19 @@ def score_from_parts(embed, out_w, out_b, cells, turn: int) -> int:
     for h in range(HIDDEN):
         tempo[h] += embed[base + h]
     raw = float(out_b) + _dot_relu(red, out_w) - _dot_relu(black, out_w)
-    return anchor_net(_round_cp(raw), material_cp(cells))
+    return _round_cp(raw)
+
+
+def score_from_parts(embed, out_w, out_b, cells, turn: int) -> int:
+    """用给定权重对局面打分。与原生核同一公式。"""
+    return anchor_net(_raw_from_parts(embed, out_w, out_b, cells, turn), material_cp(cells))
+
+
+def raw_net_cp(cells, turn: int) -> int:
+    """当前权重下、夹紧前的网络分。统计 ±300 是否绑住时用，不进搜索。"""
+    if not _READY:
+        raise RuntimeError("价值网络未装入")
+    return _raw_from_parts(_EMBED, _OUT, _BIAS, cells, turn)
 
 
 def score_position(cells, turn: int) -> int:
