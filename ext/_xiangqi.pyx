@@ -122,6 +122,20 @@ def eval_line(cells, int turn, moves):
     return evaluate_board(&b)
 
 
+def exchange_penalty_native(cells, int turn, int frm, int to, int root_side):
+    """一层兑子罚分。与 engine.search.exchange_penalty 对照。"""
+    cdef CBoard b
+    cdef int buf[90]
+    cdef int i
+    cdef bint checked
+    _ensure_init()
+    for i in range(90):
+        buf[i] = cells[i]
+    board_init_from_cells(&b, buf, turn)
+    checked = in_check(&b, b.turn)
+    return exchange_penalty_of(&b, frm, to, root_side, checked)
+
+
 def order_legal(cells, int turn):
     """按原生核排序返回当前合法着法。不含置换表着法。"""
     cdef CBoard b

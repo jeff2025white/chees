@@ -20,6 +20,22 @@ from .constants import (
     RED,
     ROWS,
     SQUARES,
+    make,
+)
+
+# 形状分在网络 ±300 之外。三项合计再夹住，避免叠过一马。
+SHAPE_CAP = 400
+_HOLLOW_FIRST = 220
+_HOLLOW_EXTRA = 80
+_HEART_HORSE = 180
+_NICHE_HIT = 200
+_NICHE_EYE = 120
+# 卧槽：马位、马腿、两个控制点（将位与宫口）。
+_NICHE = (
+    (1 * 9 + 2, 1 * 9 + 3, (0 * 9 + 4, 2 * 9 + 4), RED),
+    (1 * 9 + 6, 1 * 9 + 5, (0 * 9 + 4, 2 * 9 + 4), RED),
+    (8 * 9 + 2, 8 * 9 + 3, (9 * 9 + 4, 7 * 9 + 4), BLACK),
+    (8 * 9 + 6, 8 * 9 + 5, (9 * 9 + 4, 7 * 9 + 4), BLACK),
 )
 
 # ---------------------------------------------------------------------------
@@ -345,6 +361,81 @@ def evaluate_handcrafted(board) -> int:
     return score
 
 
+def _line_empty(cells, src: int, dst: int) -> bool:
+    """src 与 dst 在同一直线且中间没有子。两点重合不算。"""
+    if src == dst:
+        return False
+    r1, c1 = divmod(src, COLS)
+    r2, c2 = divmod(dst, COLS)
+    if r1 != r2 and c1 != c2:
+        return False
+    if r1 == r2:
+        step = 1 if c2 > c1 else -1
+        col = c1 + step
+        while col != c2:
+            if cells[r1 * COLS + col]:
+                return False
+            col += step
+        return True
+    step = 1 if r2 > r1 else -1
+    row = r1 + step
+    while row != r2:
+        if cells[row * COLS + c1]:
+            return False
+        row += step
+    return True
+
+
+def _hollow_bonus(count: int) -> int:
+    if count <= 0:
+        return 0
+    return _HOLLOW_FIRST + _HOLLOW_EXTRA * (count - 1)
+
+
+def shape_delta(board) -> int:
+    """空头炮、窝心马、卧槽马。红方视角，合计夹在 ±SHAPE_CAP。
+
+    空头炮：炮与对方将帅同线且中间无子。第一门 220，其后每门 80。
+    窝心马：马在己方九宫中心，马方 −180。
+    卧槽马：马在对方卧槽且马腿通。打到将帅当前格 200，否则 120。
+    """
+    cells = board.cells
+    red_king = black_king = -1
+    for sq, piece in enumerate(cells):
+        if piece and (piece & 7) == KING:
+            if piece < 8:
+                red_king = sq
+            else:
+                black_king = sq
+    red_hollow = black_hollow = 0
+    for sq, piece in enumerate(cells):
+        if not piece or (piece & 7) != CANNON:
+            continue
+        if piece < 8 and black_king >= 0 and _line_empty(cells, sq, black_king):
+            red_hollow += 1
+        elif piece >= 8 and red_king >= 0 and _line_empty(cells, sq, red_king):
+            black_hollow += 1
+    score = _hollow_bonus(red_hollow) - _hollow_bonus(black_hollow)
+    if cells[8 * COLS + 4] == HORSE:
+        score -= _HEART_HORSE
+    if cells[1 * COLS + 4] == make(BLACK, HORSE):
+        score += _HEART_HORSE
+    for horse_sq, leg_sq, targets, color in _NICHE:
+        piece = cells[horse_sq]
+        if piece != make(color, HORSE) or cells[leg_sq]:
+            continue
+        king = black_king if color == RED else red_king
+        if king < 0:
+            continue
+        hit = _NICHE_HIT if king in targets else _NICHE_EYE
+        score += hit if color == RED else -hit
+    if score > SHAPE_CAP:
+        return SHAPE_CAP
+    if score < -SHAPE_CAP:
+        return -SHAPE_CAP
+    return score
+
+
 def threat_delta(board) -> int:
     """行棋方一步吃子里，兑完仍赚的最大子力。红方视角，黑走则为负。
 
@@ -378,12 +469,15 @@ def evaluate(board) -> int:
     """红方视角的静态分。价值网络可用时用网络，否则用手写评估。
 
     不含一步吃子。吃子和第一层将军由静搜展开，避免立足分提前截断。
+    形状分加在网络夹紧之外。
     """
     from .value_net import active, score_position
 
     if active():
-        return score_position(board.cells, board.turn)
-    return evaluate_handcrafted(board)
+        base = score_position(board.cells, board.turn)
+    else:
+        base = evaluate_handcrafted(board)
+    return base + shape_delta(board)
 
 
 def evaluate_for(board, color: int) -> int:

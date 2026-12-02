@@ -36,6 +36,7 @@ cdef struct Searcher:
     double time_limit
     double deadline
     int max_depth
+    int root_side
     long long nodes
     bint aborted
     int cancel_gen
@@ -71,6 +72,7 @@ cdef void searcher_reset(Searcher* s, CBoard* b, int max_depth) noexcept nogil:
     cdef int i
     board_clone(&s.board, b)
     s.max_depth = max_depth
+    s.root_side = b.turn
     s.nodes = 0
     s.aborted = False
     s.root_tt_frm = -1
@@ -216,6 +218,58 @@ cdef int cycle_score(CBoard* b, int ply) noexcept nogil:
     return mag
 
 
+cdef int exchange_penalty_of(CBoard* b, int frm, int to, int root_side,
+                             bint checked) noexcept nogil:
+    """我方主动兑车、马、炮且一层交换约打平时的罚分。
+
+    子数 ≥24 为 60，≤12 为 0，中间按子数下降。与 engine/search.py 同一公式。
+    """
+    cdef int victim, kind, see, count
+    if b.turn != root_side or checked:
+        return 0
+    victim = b.cells[to]
+    if not victim:
+        return 0
+    kind = victim & 7
+    if kind != HORSE and kind != CHARIOT and kind != CANNON:
+        return 0
+    see = see_value(b, frm, to)
+    if see < -30 or see > 80:
+        return 0
+    count = b.piece_count
+    if count <= 12:
+        return 0
+    if count >= 24:
+        return 60
+    return 60 * (count - 12) / 12
+
+
+cdef int drop_perpetual_checks(CBoard* b, int* frms, int* tos, int n,
+                               int ply) noexcept nogil:
+    """拿掉走完会形成单方长将的着法。返回保留下来的着法数。"""
+    cdef int i, kept, sc
+    cdef bint gives
+    kept = 0
+    for i in range(n):
+        board_apply(b, frms[i], tos[i])
+        if not board_is_repetition(b):
+            board_undo(b)
+            frms[kept] = frms[i]
+            tos[kept] = tos[i]
+            kept += 1
+            continue
+        gives = in_check(b, b.turn)
+        board_stamp_check(b, gives)
+        sc = cycle_score(b, ply + 1) if gives else 0
+        board_undo(b)
+        if gives and sc > 0 and is_perp_score(sc):
+            continue
+        frms[kept] = frms[i]
+        tos[kept] = tos[i]
+        kept += 1
+    return kept
+
+
 cdef inline void tt_store(unsigned long long key, int depth, int score, int flag,
                           int frm, int to) noexcept nogil:
     cdef int i = <int>(key & TT_MASK)
@@ -315,6 +369,11 @@ cdef int quiesce(Searcher* s, int alpha, int beta, int ply, int qdepth) noexcept
         if n == 0:
             return -MATE_SCORE + ply
 
+    if n > 0:
+        n = drop_perpetual_checks(&s.board, frms, tos, n, ply)
+    if checked and n == 0:
+        return -perp_magnitude(ply)
+
     order_moves(s, frms, tos, n, ply, -1, -1)
     for i in range(n):
         if not checked:
@@ -360,7 +419,7 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     cdef unsigned long long key
     cdef bint checked
     cdef int R, alpha_orig, n, i, is_capture, reduction, score, best, best_frm, best_to, flag
-    cdef int stand, quiet_n, lmp_limit, stored
+    cdef int stand, quiet_n, lmp_limit, stored, pen
     cdef bint futile, is_tt, gives_check, pv_node, full_window
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
 
@@ -423,6 +482,9 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
     n = generate_legal(&s.board, s.board.turn, True, checked, frms, tos)
     if n == 0:
         return -MATE_SCORE + ply
+    n = drop_perpetual_checks(&s.board, frms, tos, n, ply)
+    if n == 0:
+        return -perp_magnitude(ply)
 
     order_moves(s, frms, tos, n, ply, tt_frm, tt_to)
     best = -INF_SCORE
@@ -458,6 +520,7 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
             if reduction > depth - 1:
                 reduction = depth - 1
 
+        pen = exchange_penalty_of(&s.board, frms[i], tos[i], s.root_side, checked)
         board_apply(&s.board, frms[i], tos[i])
         if i == 0:
             full_window = True
@@ -475,6 +538,9 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
         board_undo(&s.board)
         if s.aborted:
             return 0
+        if (pen and not is_perp_score(score)
+                and score < MATE_SCORE - 1000 and score > -(MATE_SCORE - 1000)):
+            score -= pen
 
         if score > best:
             best = score
@@ -508,10 +574,10 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
                      int* out_frm, int* out_to, int* out_score,
                      int* rfrms, int* rtos, int* rscores, int* rexact, int* rn) noexcept nogil:
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
-    cdef int n, i, prev_alpha, score
+    cdef int n, i, prev_alpha, score, pen, kept_frm, kept_to
     cdef int best_score = -INF_SCORE
     cdef int best_frm = -1, best_to = -1
-    cdef bint captured
+    cdef bint captured, root_checked
 
     n = generate_legal(&s.board, s.board.turn, False, False, frms, tos)
     if n == 0:
@@ -520,11 +586,26 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
         out_score[0] = -MATE_SCORE
         rn[0] = 0
         return 0
+    kept_frm = frms[0]
+    kept_to = tos[0]
+    root_checked = in_check(&s.board, s.board.turn)
+    n = drop_perpetual_checks(&s.board, frms, tos, n, 0)
+    if n == 0:
+        out_frm[0] = kept_frm
+        out_to[0] = kept_to
+        out_score[0] = -perp_magnitude(0)
+        rfrms[0] = kept_frm
+        rtos[0] = kept_to
+        rscores[0] = out_score[0]
+        rexact[0] = 1
+        rn[0] = 1
+        return 1
 
     order_moves(s, frms, tos, n, 0, s.root_tt_frm, s.root_tt_to)
     rn[0] = 0
     for i in range(n):
         prev_alpha = alpha
+        pen = exchange_penalty_of(&s.board, frms[i], tos[i], s.root_side, root_checked)
         board_apply(&s.board, frms[i], tos[i])
         if i == 0:
             captured = True
@@ -546,6 +627,9 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
         board_undo(&s.board)
         if s.aborted:
             break
+        if (pen and not is_perp_score(score)
+                and score < MATE_SCORE - 1000 and score > -(MATE_SCORE - 1000)):
+            score -= pen
         rfrms[rn[0]] = frms[i]
         rtos[rn[0]] = tos[i]
         rscores[rn[0]] = score

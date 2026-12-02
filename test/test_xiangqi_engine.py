@@ -610,5 +610,181 @@ def _named(board, name):
     raise AssertionError(name)
 
 
+def _grid(rows, turn=RED):
+    return Board.from_grid("\n".join(rows), turn)
+
+
+class TestShapeDelta(unittest.TestCase):
+    def test_hollow_cannon_and_heart_horse(self):
+        from engine.evaluate import shape_delta
+
+        hollow = _grid([
+            "....k....",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "....C....",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(hollow), 220)
+
+        both = _grid([
+            "C...k....",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "....C....",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(both), 300)
+
+        heart = _grid([
+            "....k....",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "....N....",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(heart), -180)
+
+        black = _grid([
+            "....k....",
+            ".........",
+            "....c....",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "....K....",
+        ])
+        self.assertEqual(shape_delta(black), -220)
+
+    def test_niche_horse_depends_on_leg_and_king(self):
+        from engine._xiangqi import eval_line
+        from engine.evaluate import evaluate, shape_delta
+
+        hit = _grid([
+            "....k....",
+            "..N......",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(hit), 200)
+        self.assertEqual(eval_line(hit.cells, RED, []), evaluate(hit))
+
+        blocked = _grid([
+            "....k....",
+            "..Np.....",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(blocked), 0)
+
+        aside = _grid([
+            "...k.....",
+            "..N......",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(aside), 120)
+
+    def test_shape_sum_is_capped(self):
+        from engine.evaluate import SHAPE_CAP, shape_delta
+
+        stacked = _grid([
+            "C...k....",
+            "..N......",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "....C....",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(stacked), SHAPE_CAP)
+
+
+class TestExchangePenalty(unittest.TestCase):
+    def test_equal_rook_trade_is_penalized_and_a_free_rook_is_not(self):
+        from engine._xiangqi import exchange_penalty_native
+        from engine.notation import move_to_iccs
+        from engine.search import exchange_penalty
+
+        rows = ["........."] * 10
+        rows[0] = "r...k...."
+        rows[2] = ".n......."
+        rows[3] = "R........"
+        rows[9] = "...K....."
+        # 凑满 24 子，罚分取满 60。马腿 (1,1) 空着，能吃回红车。
+        rows[4] = "ppppppp.."
+        rows[6] = "PPPPPPPP."
+        rows[7] = "PPPP....."
+        board = _grid(rows)
+        self.assertGreaterEqual(board.piece_count, 24)
+        trade = (3 * 9 + 0, 0)
+        self.assertIn(trade, generate_legal(board))
+        self.assertEqual(exchange_penalty(board, trade), 60)
+        self.assertEqual(
+            exchange_penalty_native(board.cells, RED, trade[0], trade[1], RED),
+            60,
+        )
+        self.assertEqual(see_value(board, trade), 0)
+
+        free = _grid([
+            "....k....",
+            ".........",
+            ".........",
+            ".........",
+            "....r....",
+            ".........",
+            "....R....",
+            ".........",
+            ".........",
+            "......K..",
+        ])
+        grab = (6 * 9 + 4, 4 * 9 + 4)
+        self.assertEqual(exchange_penalty(free, grab), 0)
+        found = search(free, time_limit=1.5, max_depth=2, top_n=0, fill_pv=False)
+        self.assertEqual(move_to_iccs(found.best_move), move_to_iccs(grab))
+
+        found = search(board, time_limit=2.0, max_depth=3, top_n=0, fill_pv=False)
+        self.assertNotEqual(tuple(found.best_move), trade)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

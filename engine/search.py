@@ -81,6 +81,35 @@ def move_repeats(board, move) -> bool:
         board.undo()
 
 
+def exchange_penalty(board, move, root_side=None) -> int:
+    """我方主动兑车、马、炮且一层交换约打平时的罚分。
+
+    子数 ≥24 为 60，≤12 为 0，中间按子数下降。对方吃子、被将军、
+    白吃或明显占便宜都不扣。与原生核 exchange_penalty_of 同一公式。
+    """
+    from .constants import CANNON, CHARIOT, HORSE
+    from .evaluate import see_value
+    from .movegen import in_check
+
+    if root_side is None:
+        root_side = board.turn
+    if board.turn != root_side or in_check(board, board.turn):
+        return 0
+    frm, to = move
+    victim = board.cells[to]
+    if not victim or (victim & 7) not in (HORSE, CHARIOT, CANNON):
+        return 0
+    see = see_value(board, (frm, to))
+    if see < -30 or see > 80:
+        return 0
+    count = board.piece_count
+    if count <= 12:
+        return 0
+    if count >= 24:
+        return 60
+    return 60 * (count - 12) // 12
+
+
 try:
     from engine._xiangqi import bump_search_gen as _bump_search_gen
     from engine._xiangqi import current_search_gen as _current_search_gen

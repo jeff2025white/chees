@@ -59,7 +59,8 @@ class TestValueNet(unittest.TestCase):
     def test_inactive_uses_handcrafted(self):
         install(None)
         board = Board.from_fen(START_FEN)
-        self.assertEqual(evaluate(board), evaluate_handcrafted(board))
+        from engine.evaluate import shape_delta
+        self.assertEqual(evaluate(board), evaluate_handcrafted(board) + shape_delta(board))
 
     def test_symmetric_start_is_zero_without_tempo(self):
         embed, out_w, _bias = _toy_weights()
@@ -74,9 +75,10 @@ class TestValueNet(unittest.TestCase):
         embed, out_w, bias = _toy_weights()
         install(embed, out_w, bias)
         board = Board.from_fen(START_FEN)
+        from engine.evaluate import shape_delta
         self.assertEqual(
             evaluate(board),
-            score_from_parts(embed, out_w, bias, board.cells, RED),
+            score_from_parts(embed, out_w, bias, board.cells, RED) + shape_delta(board),
         )
         board.apply(iccs_to_move("h3e3"))
         self.assertEqual(
@@ -130,13 +132,15 @@ class TestValueNet(unittest.TestCase):
         board = Board.from_fen(fen)
         for iccs in ("a1b1", "g9g7", "b1b8"):
             board.apply(iccs_to_move(iccs))
+        from engine.evaluate import shape_delta
         mat = material_cp(board.cells)
         score = evaluate(board)
+        shape = shape_delta(board)
         self.assertLess(mat, -400)
-        self.assertEqual(score, anchor_net(score, mat))
+        self.assertEqual(score - shape, anchor_net(raw_net_cp(board.cells, board.turn), mat))
         self.assertLess(score, 0)
-        self.assertGreaterEqual(score, mat)
-        self.assertLessEqual(score, mat + NET_POS_CAP)
+        self.assertGreaterEqual(score - shape, mat)
+        self.assertLessEqual(score - shape, mat + NET_POS_CAP)
         from engine._xiangqi import eval_line
         native = eval_line(Board.from_fen(fen).cells, RED, [
             iccs_to_move(iccs) for iccs in ("a1b1", "g9g7", "b1b8")
