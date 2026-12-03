@@ -64,10 +64,10 @@ cdef int _shape_clamp(int score) noexcept nogil:
     return score
 
 
-cdef int _hollow_bonus(int count) noexcept nogil:
+cdef int _count_bonus(int count, int first, int extra) noexcept nogil:
     if count <= 0:
         return 0
-    return 220 + 80 * (count - 1)
+    return first + extra * (count - 1)
 
 
 cdef bint _line_empty(CBoard* b, int src, int dst) noexcept nogil:
@@ -109,22 +109,40 @@ cdef int _niche_bonus(CBoard* b, int horse_sq, int leg_sq, int t0, int t1,
 
 cdef int shape_delta(CBoard* b) noexcept nogil:
     """与 engine/evaluate.py 的 shape_delta 相同。"""
-    cdef int score, sq, piece, red_hollow, black_hollow
+    cdef int score, sq, piece, r, c, red_hollow, black_hollow
+    cdef int red_back, black_back, red_center, black_center
     cdef int red_king, black_king, red_horse, black_horse
     red_king = b.kings[0]
     black_king = b.kings[1]
     red_hollow = 0
     black_hollow = 0
+    red_back = 0
+    black_back = 0
+    red_center = 0
+    black_center = 0
     for sq in range(SQUARES):
         piece = b.cells[sq]
         if (piece & 7) != CANNON or piece == 0:
             continue
+        r = sq // COLS
+        c = sq % COLS
         if piece < 8:
             if black_king >= 0 and _line_empty(b, sq, black_king):
                 red_hollow += 1
-        elif red_king >= 0 and _line_empty(b, sq, red_king):
-            black_hollow += 1
-    score = _hollow_bonus(red_hollow) - _hollow_bonus(black_hollow)
+            if r == 0:
+                red_back += 1
+            if c == 4:
+                red_center += 1
+        else:
+            if red_king >= 0 and _line_empty(b, sq, red_king):
+                black_hollow += 1
+            if r == 9:
+                black_back += 1
+            if c == 4:
+                black_center += 1
+    score = _count_bonus(red_hollow, 220, 80) - _count_bonus(black_hollow, 220, 80)
+    score += _count_bonus(red_back, 160, 60) - _count_bonus(black_back, 160, 60)
+    score += _count_bonus(red_center, 120, 40) - _count_bonus(black_center, 120, 40)
     if b.cells[76] == HORSE:
         score -= 180
     if b.cells[13] == ((BLACK << 3) | HORSE):
@@ -143,7 +161,8 @@ cdef int evaluate_board(CBoard* b) noexcept nogil:
     cdef int score = b.base_score
     # 立足分不含一步吃子。吃子交给静搜，避免 stand >= beta 时不再验证。
     if VALUE_READY:
-        return anchor_net(value_score(b.value_red, b.value_black), material_cp(b)) + shape_delta(b)
+        # 形状并进 ±300。网络已经顶满时，不能再靠中线炮等把丢子抬回去。
+        return anchor_net(value_score(b.value_red, b.value_black) + shape_delta(b), material_cp(b))
     cdef bint opening = board_is_opening(b)
     cdef int red_a = 0, red_e = 0, black_a = 0, black_e = 0, devel = 0
     cdef int file_red_ch[9], file_red_ca[9], file_black_ch[9], file_black_ca[9]

@@ -23,10 +23,14 @@ from .constants import (
     make,
 )
 
-# 形状分在网络 ±300 之外。三项合计再夹住，避免叠过一马。
+# 形状分在网络 ±300 之外。五项合计再夹住，避免叠过一马。
 SHAPE_CAP = 400
 _HOLLOW_FIRST = 220
 _HOLLOW_EXTRA = 80
+_BACK_FIRST = 160
+_BACK_EXTRA = 60
+_CENTER_FIRST = 120
+_CENTER_EXTRA = 40
 _HEART_HORSE = 180
 _NICHE_HIT = 200
 _NICHE_EYE = 120
@@ -386,16 +390,18 @@ def _line_empty(cells, src: int, dst: int) -> bool:
     return True
 
 
-def _hollow_bonus(count: int) -> int:
+def _count_bonus(count: int, first: int, extra: int) -> int:
     if count <= 0:
         return 0
-    return _HOLLOW_FIRST + _HOLLOW_EXTRA * (count - 1)
+    return first + extra * (count - 1)
 
 
 def shape_delta(board) -> int:
-    """空头炮、窝心马、卧槽马。红方视角，合计夹在 ±SHAPE_CAP。
+    """空头炮、底线炮、中线炮、窝心马、卧槽马。红方视角，合计夹在 ±SHAPE_CAP。
 
     空头炮：炮与对方将帅同线且中间无子。第一门 220，其后每门 80。
+    底线炮：我方炮在对方底线。第一门 160，其后每门 60。
+    中线炮：我方炮在中路。第一门 120，其后每门 40。
     窝心马：马在己方九宫中心，马方 −180。
     卧槽马：马在对方卧槽且马腿通。打到将帅当前格 200，否则 120。
     """
@@ -408,14 +414,32 @@ def shape_delta(board) -> int:
             else:
                 black_king = sq
     red_hollow = black_hollow = 0
+    red_back = black_back = 0
+    red_center = black_center = 0
     for sq, piece in enumerate(cells):
         if not piece or (piece & 7) != CANNON:
             continue
-        if piece < 8 and black_king >= 0 and _line_empty(cells, sq, black_king):
-            red_hollow += 1
-        elif piece >= 8 and red_king >= 0 and _line_empty(cells, sq, red_king):
-            black_hollow += 1
-    score = _hollow_bonus(red_hollow) - _hollow_bonus(black_hollow)
+        row, col = divmod(sq, COLS)
+        if piece < 8:
+            if black_king >= 0 and _line_empty(cells, sq, black_king):
+                red_hollow += 1
+            if row == 0:
+                red_back += 1
+            if col == 4:
+                red_center += 1
+        else:
+            if red_king >= 0 and _line_empty(cells, sq, red_king):
+                black_hollow += 1
+            if row == ROWS - 1:
+                black_back += 1
+            if col == 4:
+                black_center += 1
+    score = _count_bonus(red_hollow, _HOLLOW_FIRST, _HOLLOW_EXTRA)
+    score -= _count_bonus(black_hollow, _HOLLOW_FIRST, _HOLLOW_EXTRA)
+    score += _count_bonus(red_back, _BACK_FIRST, _BACK_EXTRA)
+    score -= _count_bonus(black_back, _BACK_FIRST, _BACK_EXTRA)
+    score += _count_bonus(red_center, _CENTER_FIRST, _CENTER_EXTRA)
+    score -= _count_bonus(black_center, _CENTER_FIRST, _CENTER_EXTRA)
     if cells[8 * COLS + 4] == HORSE:
         score -= _HEART_HORSE
     if cells[1 * COLS + 4] == make(BLACK, HORSE):
@@ -469,15 +493,19 @@ def evaluate(board) -> int:
     """红方视角的静态分。价值网络可用时用网络，否则用手写评估。
 
     不含一步吃子。吃子和第一层将军由静搜展开，避免立足分提前截断。
-    形状分加在网络夹紧之外。
+    有网络时，形状分并进 ±NET_POS_CAP：网络已经顶满，形状不能再把
+    丢车换炮抬回接近 0。没有网络时，形状分仍加在手写评估外面。
     """
-    from .value_net import active, score_position
+    from .value_net import active, anchor_net, material_cp, raw_net_cp
 
+    shape = shape_delta(board)
     if active():
-        base = score_position(board.cells, board.turn)
-    else:
-        base = evaluate_handcrafted(board)
-    return base + shape_delta(board)
+        # 位置分 = 网络分 − 子力 + 形状，合计夹在 ±NET_POS_CAP。
+        return anchor_net(
+            raw_net_cp(board.cells, board.turn) + shape,
+            material_cp(board.cells),
+        )
+    return evaluate_handcrafted(board) + shape
 
 
 def evaluate_for(board, color: int) -> int:

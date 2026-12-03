@@ -134,18 +134,39 @@ class TestValueNet(unittest.TestCase):
             board.apply(iccs_to_move(iccs))
         from engine.evaluate import shape_delta
         mat = material_cp(board.cells)
-        score = evaluate(board)
+        raw = raw_net_cp(board.cells, board.turn)
         shape = shape_delta(board)
+        score = evaluate(board)
         self.assertLess(mat, -400)
-        self.assertEqual(score - shape, anchor_net(raw_net_cp(board.cells, board.turn), mat))
+        self.assertEqual(score, anchor_net(raw + shape, mat))
         self.assertLess(score, 0)
-        self.assertGreaterEqual(score - shape, mat)
-        self.assertLessEqual(score - shape, mat + NET_POS_CAP)
+        self.assertGreaterEqual(score, mat - NET_POS_CAP)
+        self.assertLessEqual(score, mat + NET_POS_CAP)
         from engine._xiangqi import eval_line
         native = eval_line(Board.from_fen(fen).cells, RED, [
             iccs_to_move(iccs) for iccs in ("a1b1", "g9g7", "b1b8")
         ])
         self.assertEqual(native, score)
+
+    def test_saturated_net_does_not_keep_a_shape_bonus(self):
+        """网络已经比子力高出一截时，中线炮不能再把丢车换炮抬回 0 附近。"""
+        load_file()
+        fen = (
+            "3rkab2/1c2aRcr1/2n1b1n2/p1N1p3p/9/"
+            "2P6/P3P3P/1C2C1N2/9/R1BAKAB2 w - - 0 1"
+        )
+        board = Board.from_fen(fen)
+        for iccs in ("f9g9", "b9g9"):
+            board.apply(iccs_to_move(iccs))
+        from engine.evaluate import shape_delta
+        mat = material_cp(board.cells)
+        raw = raw_net_cp(board.cells, board.turn)
+        shape = shape_delta(board)
+        score = evaluate(board)
+        self.assertGreater(shape, 0)
+        self.assertGreater(raw - mat, NET_POS_CAP)
+        self.assertEqual(score, mat + NET_POS_CAP)
+        self.assertLess(score, -100)
 
     def test_hanging_piece_is_quiet_until_search(self):
         """静态分不含无根子。吃完还有回击的车不计整车；没人看的马仍会被吃掉。"""

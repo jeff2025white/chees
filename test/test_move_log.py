@@ -7,11 +7,14 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from engine.constants import START_FEN
+from ui.app import manual_capture_path
 from ui.move_log import (
     MoveLog,
+    archive_log_path,
     format_move_record,
     is_logged_opening,
     piece_distribution,
+    shot_label,
     ui_summary,
 )
 
@@ -74,6 +77,23 @@ class TestMoveLog(unittest.TestCase):
             "#3  车五进一 (e2e3)  +0.20  完成4  120ms",
         )
         self.assertNotIn("【开局】", text)
+        self.assertNotIn("截图", text)
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        analysis.path = os.path.join(repo, "images", "capture_20261203_143850.png")
+        logged = format_move_record(3, analysis, decision, when="2026-11-29 22:00:00")
+        self.assertIn("截图  images/capture_20261203_143850.png", logged)
+
+    def test_manual_capture_path_avoids_overwrite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = manual_capture_path(folder, "20261203_145200")
+            self.assertTrue(first.endswith("capture_20261203_145200.png"))
+            open(first, "wb").close()
+            second = manual_capture_path(folder, "20261203_145200")
+            self.assertTrue(second.endswith("capture_20261203_145200_2.png"))
+            self.assertEqual(
+                shot_label(first),
+                "capture_20261203_145200.png",
+            )
 
     def test_seq_continues_from_file(self):
         grid = _blank()
@@ -97,7 +117,7 @@ class TestMoveLog(unittest.TestCase):
             self.assertIn("#1  ", body)
             self.assertIn("#3  ", body)
 
-    def test_opening_marks_both_logs_and_clears_disk(self):
+    def test_opening_starts_a_new_log_and_keeps_three(self):
         analysis = _Analysis(_blank())
         mid = {
             "best_move": {"chinese": "车五进一", "iccs": "e2e3", "score_text": "+0.20"},
@@ -126,6 +146,28 @@ class TestMoveLog(unittest.TestCase):
             self.assertNotIn("#2  ", body)
             self.assertIn("【开局】", body)
             self.assertIn(START_FEN.replace(" w ", " b "), body)
+            previous = archive_log_path(path, 1)
+            with open(previous, encoding="utf-8") as fh:
+                old = fh.read()
+            self.assertIn("#1  ", old)
+            self.assertIn("#2  ", old)
+            self.assertNotIn("【开局】", old)
+            # 开局画面再记一次：仍是当前这一局，不把刚归档的旧局挤掉
+            self.assertEqual(log.append(analysis, opening), 1)
+            with open(previous, encoding="utf-8") as fh:
+                self.assertIn("#2  ", fh.read())
+            self.assertFalse(os.path.isfile(archive_log_path(path, 2)))
+            # 再开两局：三份都在；第四局覆盖最旧的
+            self.assertEqual(log.append(analysis, mid), 2)
+            self.assertEqual(log.append(analysis, opening), 1)
+            self.assertEqual(log.append(analysis, mid), 2)
+            self.assertEqual(log.append(analysis, opening), 1)
+            self.assertTrue(os.path.isfile(archive_log_path(path, 2)))
+            with open(archive_log_path(path, 2), encoding="utf-8") as fh:
+                oldest = fh.read()
+            self.assertIn("【开局】", oldest)
+            with open(path, encoding="utf-8") as fh:
+                self.assertNotIn("车五进一", fh.read())
             text = format_move_record(1, analysis, opening, when="2026-11-29 23:00:00")
             self.assertTrue(text.startswith("#1  2026-11-29 23:00:00  【开局】"))
             self.assertIn("局面  红方在下  我方=红  红1/黑1  命中2  【开局】", text)

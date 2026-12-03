@@ -1,8 +1,10 @@
 """着法落盘日志：给算法复盘用。界面滚动日志只留同一序号的一行摘要。
 
-文件：logs/moves.log。平常追加，序号从文件里已有的最大 #N 接着编。
+当前局：logs/moves.log。平常追加，序号从文件里已有的最大 #N 接着编。
 检测到标准开局（棋子布局与 START_FEN 相同，不计行棋方）时，界面和落盘都标
-【开局】，并清空落盘，这一条从 #1 重新计。
+【开局】，当前局改从 #1 记。已有的一局挪到 logs/moves.1.log，再上一局在
+logs/moves.2.log。一共留 3 份，再开新局就丢掉最旧的那份。
+同一盘开局被重复记到时，只重写当前这份，不再往后挪。
 """
 
 import os
@@ -14,6 +16,7 @@ from engine.constants import START_FEN
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOVE_LOG_PATH = os.path.join(_ROOT, "logs", "moves.log")
+LOG_KEEP = 3
 _START_PLACEMENT = START_FEN.split()[0]
 
 _FILES = "abcdefghi"
@@ -113,6 +116,21 @@ def is_logged_opening(decision) -> bool:
     return bool(fen) and fen.split()[0] == _START_PLACEMENT
 
 
+def shot_label(path: str) -> str:
+    """着法日志里的截图路径。仓库内用相对路径，否则只用文件名。"""
+    if not path:
+        return ""
+    norm = os.path.normpath(path)
+    root = os.path.normpath(_ROOT)
+    try:
+        rel = os.path.relpath(norm, root)
+    except ValueError:
+        rel = os.path.basename(norm)
+    if rel.startswith(".."):
+        rel = os.path.basename(norm)
+    return rel.replace("\\", "/")
+
+
 def format_move_record(seq: int, analysis, decision, when: str = "") -> str:
     """一条完整着法记录。seq 与界面 `#seq` 相同。"""
     info = (decision or {}).get("search") or {}
@@ -165,6 +183,9 @@ def format_move_record(seq: int, analysis, decision, when: str = "") -> str:
         lines.append(f"推演  {pv_txt}")
     if fen:
         lines.append(f"fen   {fen}")
+    shot = shot_label(getattr(analysis, "path", "") or "")
+    if shot:
+        lines.append(f"截图  {shot}")
     if not getattr(analysis, "valid", True):
         lines.append("校验  未通过")
     return "\n".join(lines) + "\n\n"
@@ -185,6 +206,44 @@ def ui_summary(seq: int, decision) -> str:
     )
 
 
+def archive_log_path(path: str, index: int) -> str:
+    """上一局是 index=1（moves.1.log），再上一局是 index=2。"""
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    return os.path.join(folder, f"{stem}.{index}{ext}")
+
+
+def _only_opening_record(path: str) -> bool:
+    """当前文件只有一条【开局】。重复看到开局时不把这一条再归档。"""
+    if not path or not os.path.isfile(path):
+        return False
+    if os.path.getsize(path) == 0 or os.path.getsize(path) > 8192:
+        return False
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    if "【开局】" not in text:
+        return False
+    nums = [int(n) for n in _SEQ_RE.findall(text)]
+    return bool(nums) and max(nums) == 1
+
+
+def rotate_move_logs(path: str, keep: int = LOG_KEEP) -> None:
+    """新开局前把现有日志往后挪。满 keep 份时删除最旧的一份。"""
+    if keep < 2 or not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    oldest = archive_log_path(path, keep - 1)
+    if os.path.isfile(oldest):
+        os.remove(oldest)
+    for index in range(keep - 2, 0, -1):
+        src = archive_log_path(path, index)
+        if os.path.isfile(src):
+            os.replace(src, archive_log_path(path, index + 1))
+    os.replace(path, archive_log_path(path, 1))
+
+
 def last_seq(path: str) -> int:
     """读文件末尾已有的最大序号。文件不存在时为 0。"""
     if not path or not os.path.isfile(path):
@@ -199,7 +258,10 @@ def last_seq(path: str) -> int:
 
 
 class MoveLog:
-    """追加写入。每次成功算出一条着法，序号加一。标准开局会先清空文件。"""
+    """追加写入。每次成功算出一条着法，序号加一。
+
+    标准开局另起一份当前日志，并从 #1 计。旧局留在同目录的归档里，最多 3 份。
+    """
 
     def __init__(self, path: str = MOVE_LOG_PATH):
         self.path = path
@@ -210,6 +272,8 @@ class MoveLog:
         with self._lock:
             opening = is_logged_opening(decision)
             if opening:
+                if not _only_opening_record(self.path):
+                    rotate_move_logs(self.path)
                 self.seq = 0
             self.seq += 1
             seq = self.seq

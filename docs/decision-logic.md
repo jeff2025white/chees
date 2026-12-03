@@ -319,7 +319,7 @@ game_status(board, color) → (status, legal_moves)
 - **红方视角**：`evaluate(board) → int`，正数 = 红方占优，单位厘兵
 - **指定方视角**：`evaluate_for(board, color)`，非红方时取负
 - 搜索中 `turn` 是 BLACK 时把 `stand = -evaluate(board)`
-- **价值网络（默认）**：`engine/models/value_net.bin` 存在时，`evaluate` 用网络分，不再扫盘。原生核为红、黑各放一条 128 维累加器，格子翻到视角方底线在下，两边共用 `engine/value_net.py` 里的权重。走子只改动过的棋子；`SIDE_FEAT` 只加在即将走子的那条累加器上。网络输出先夹在 ±8000。训练标签是人类对局胜负，手写子力只作尺度锚。叶子分 = 不含将帅的子力 + 位置分。位置分 = 网络分 − 子力，再限制在 ±300（`NET_POS_CAP`）。一步吃子不计入立足分，由静搜展开。`threat_delta` 只供诊断。Python `anchor_net` 与原生 `evaluate_board` 同一公式。细则见 [phase-strategy.md](phase-strategy.md)。
+- **价值网络（默认）**：`engine/models/value_net.bin` 存在时，`evaluate` 用网络分，不再扫盘。原生核为红、黑各放一条 128 维累加器，格子翻到视角方底线在下，两边共用 `engine/value_net.py` 里的权重。走子只改动过的棋子；`SIDE_FEAT` 只加在即将走子的那条累加器上。网络输出先夹在 ±8000。训练标签是人类对局胜负，手写子力只作尺度锚。叶子分 = 不含将帅的子力 + 位置分。位置分 = 网络分 − 子力 + 形状分，合计再限制在 ±300（`NET_POS_CAP`）。一步吃子不计入立足分，由静搜展开。`threat_delta` 只供诊断。Python `anchor_net` 与原生 `evaluate_board` 同一公式。细则见 [phase-strategy.md](phase-strategy.md)。
 - **手写回退**：文件缺失或损坏时走 `evaluate_handcrafted`。`Board.base_score` = 子力 + PST；其上单次扫盘补算出子、将帅安全、车炮控线和开局深入。
 
 手写子力 + PST（深入惩罚在扫盘里按 `is_opening()` 另加，不进 `base_score`）：
