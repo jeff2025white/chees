@@ -15,7 +15,7 @@ description: >-
 
 ## 步骤
 
-1. 序号走落盘日志，没有序号就用用户给的 FEN 和着法。当前局是 `logs/moves.log`，上一局是 `logs/moves.1.log`，再上一局是 `logs/moves.2.log`。当前文件已是新的【开局】、用户问的是刚才那局时，给脚本加 `--log logs/moves.1.log`。在仓库根目录运行：
+1. 序号走落盘日志，没有序号就用用户给的 FEN 和着法。在仓库根目录运行：
 
 ```bash
 python .cursor/skills/xiangqi-move-reason/scripts/explain_move.py --seq 97

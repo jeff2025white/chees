@@ -618,10 +618,21 @@ class TestShapeDelta(unittest.TestCase):
     def test_hollow_cannon_and_heart_horse(self):
         from engine.evaluate import shape_delta
 
-        # 炮不在对方底线、也不在中路，只计空头炮。
         hollow = _grid([
+            "....k....",
             ".........",
             ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "....C....",
+            ".........",
+            "...K.....",
+        ])
+        self.assertEqual(shape_delta(hollow), 220)
+
+        both = _grid([
             "C...k....",
             ".........",
             ".........",
@@ -629,19 +640,7 @@ class TestShapeDelta(unittest.TestCase):
             ".........",
             ".........",
             ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(hollow), 220)
-
-        both = _grid([
-            ".........",
-            ".........",
-            "C...k...C",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
+            "....C....",
             ".........",
             "...K.....",
         ])
@@ -664,134 +663,16 @@ class TestShapeDelta(unittest.TestCase):
         black = _grid([
             "....k....",
             ".........",
+            "....c....",
             ".........",
             ".........",
             ".........",
             ".........",
             ".........",
             ".........",
-            "...K...c.",
-            ".........",
+            "....K....",
         ])
         self.assertEqual(shape_delta(black), -220)
-
-    def test_back_rank_and_central_cannon(self):
-        from engine._xiangqi import eval_line
-        from engine.evaluate import evaluate, shape_delta
-
-        back = _grid([
-            ".C.......",
-            "....k....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(back), 160)
-        self.assertEqual(eval_line(back.cells, RED, []), evaluate(back))
-
-        two_back = _grid([
-            ".C.....C.",
-            "....k....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(two_back), 220)
-
-        center = _grid([
-            "...k.....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "....C....",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(center), 120)
-        self.assertEqual(eval_line(center.cells, RED, []), evaluate(center))
-
-        two_center = _grid([
-            "...k.....",
-            ".........",
-            ".........",
-            "....C....",
-            ".........",
-            ".........",
-            "....C....",
-            ".........",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(two_center), 160)
-
-        sunk_center = _grid([
-            "....C....",
-            "...k.....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(sunk_center), 280)
-
-        hollow_back = _grid([
-            "C...k....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(hollow_back), 380)
-
-        hollow_center = _grid([
-            "....k....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "....C....",
-            ".........",
-            ".........",
-            "...K.....",
-        ])
-        self.assertEqual(shape_delta(hollow_center), 340)
-
-        black_back = _grid([
-            "....k....",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            ".........",
-            "...K.....",
-            ".c.......",
-        ])
-        self.assertEqual(shape_delta(black_back), -160)
 
     def test_niche_horse_depends_on_leg_and_king(self):
         from engine._xiangqi import eval_line

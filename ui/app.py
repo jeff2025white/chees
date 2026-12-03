@@ -16,9 +16,8 @@
 自动监听（Windows）：找「手游助手」窗口 → 每 0.5s 截客户区
 → 墨迹动画（开关，默认关）→ analyze_array → 主将判定棋盘 → 行棋方（头像绿量 / 局面差分，可关）
 → 我方棋子+全盘相对「上次开搜」未变则跳过；对方行棋（判定开时）不改已算基准；计算中局面再变则打断并另开线程。
-每算出一步，界面只追加一行 `#序号`，完整棋局写入 logs/moves.log（序号相同）。标准开局标【开局】并另起一份落盘、从 #1 重计；旧局留在 moves.1.log、moves.2.log，满 3 份丢掉最旧的。
-自动监听默认不落盘；「自动截图」拉杆 >0 时写入 images/auto/ 并环形保留。
-「重新截图」始终写入 images/capture_时间.png，与拉杆无关。
+每算出一步，界面只追加一行 `#序号`，完整棋局写入 logs/moves.log（序号相同）。标准开局标【开局】并清空落盘、从 #1 重计。
+截图默认不落盘；「自动截图」拉杆 >0 时写入 images/auto/ 并环形保留。
 本窗标题可显示为「QQ游戏」，与截图目标关键字分开。
 """
 
@@ -256,20 +255,6 @@ def _warm_recognizer():
         load_color_templates()
     except Exception:
         return
-
-
-def manual_capture_path(folder, stamp=None) -> str:
-    """重新截图的落盘路径。同一秒再截则加 _2、_3，避免覆盖。"""
-    stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
-    candidate = os.path.join(folder, f"capture_{stamp}.png")
-    if not os.path.exists(candidate):
-        return candidate
-    n = 2
-    while True:
-        candidate = os.path.join(folder, f"capture_{stamp}_{n}.png")
-        if not os.path.exists(candidate):
-            return candidate
-        n += 1
 
 
 def _fmt_ms(ms) -> str:
@@ -761,10 +746,10 @@ class ChessApp:
             return
         flow.mark("截图", f"{pil_img.width}×{pil_img.height}")
 
-        folder = os.path.join(_ROOT, "images")
+        folder = self.dir_path or os.path.join(_ROOT, "images")
         os.makedirs(folder, exist_ok=True)
-        save_path = manual_capture_path(folder)
-        name = os.path.basename(save_path)
+        name = time.strftime("capture_%Y%m%d_%H%M%S") + ".png"
+        save_path = os.path.join(folder, name)
         try:
             pil_img.save(save_path)
         except OSError as exc:
@@ -773,8 +758,7 @@ class ChessApp:
             self._log_step(f"截图保存失败：{exc}", warn=True)
             messagebox.showerror("截图失败", str(exc))
             return
-        flow.mark("存盘", name)
-        self._log_step(f"截图已保存 images/{name}")
+        flow.mark("存盘", os.path.basename(save_path))
 
         # 更新当前图片列表，但不走「请点计算」提示
         self.dir_path = folder
