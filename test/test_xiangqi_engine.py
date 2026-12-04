@@ -444,6 +444,25 @@ class TestSeeAndDeep(unittest.TestCase):
             PIECE_VALUE[HORSE] - PIECE_VALUE[CHARIOT],
         )
 
+    def test_order_defers_losing_capture(self):
+        """无根的吃子排在安静着前面；不将军的亏子吃子排在安静着后面。"""
+        from engine._xiangqi import order_legal
+
+        free = Board.from_fen("3k5/9/4n4/9/9/9/9/9/4R4/4K4 w - - 0 1")
+        ordered = [tuple(mv) for mv in order_legal(free.cells, free.turn)]
+        cap = next(mv for mv in ordered if free.cells[mv[1]])
+        first_quiet = next(i for i, mv in enumerate(ordered) if not free.cells[mv[1]])
+        self.assertLess(ordered.index(cap), first_quiet)
+
+        board = Board.from_fen("3k5/9/4n4/6n2/9/9/9/9/4R4/4K4 w - - 0 1")
+        ordered = [tuple(mv) for mv in order_legal(board.cells, board.turn)]
+        losing = next(
+            mv for mv in ordered
+            if board.cells[mv[1]] and (board.cells[mv[1]] & 7) == HORSE
+        )
+        first_quiet = next(i for i, mv in enumerate(ordered) if not board.cells[mv[1]])
+        self.assertGreater(ordered.index(losing), first_quiet)
+
     def test_see_rook_takes_undefended_horse_is_gain(self):
         """车吃无根马：SEE 应为整只马价值。"""
         fen = "4k4/9/4n4/9/9/9/9/9/4R4/4K4 w - - 0 1"

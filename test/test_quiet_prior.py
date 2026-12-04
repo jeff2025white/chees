@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from engine.board import Board
+from engine.evaluate import see_value
 from engine.book import iccs_to_move
 from engine.constants import START_FEN
 from engine.iccs_record import cglemon_token_to_iccs, parse_cglemon_games
@@ -73,7 +74,6 @@ class TestQuietPrior(unittest.TestCase):
         board = Board.from_fen(START_FEN)
         before = [tuple(mv) for mv in order_legal(board.cells, board.turn)]
         quiet = next(mv for mv in before if not board.cells[mv[1]])
-        capture_rank = [i for i, mv in enumerate(before) if board.cells[mv[1]]]
         scores = [0] * PRIOR_SLOTS
         scores[quiet[0] * 90 + quiet[1]] = MAX_BONUS
         install_table(scores)
@@ -83,7 +83,9 @@ class TestQuietPrior(unittest.TestCase):
         self.assertEqual(bonus_at(*quiet), MAX_BONUS)
         first_quiet = next(i for i, mv in enumerate(after) if not board.cells[mv[1]])
         self.assertTrue(all(board.cells[mv[1]] for mv in after[:first_quiet]))
-        self.assertEqual(len(capture_rank), first_quiet)
+        for i, mv in enumerate(after):
+            if board.cells[mv[1]] and see_value(board, mv) >= 0:
+                self.assertLess(i, first_quiet)
 
     def test_ocgdb_mainline_skips_variations(self):
         def pack(frm, to):

@@ -150,7 +150,7 @@ def order_legal(cells, int turn):
     board_init_from_cells(&b, buf, turn)
     searcher_init(&s, &b, 1.0, 1)
     n = generate_legal(&b, turn, False, False, frms, tos)
-    order_moves(&s, frms, tos, n, 0, -1, -1)
+    order_moves(&s, frms, tos, n, 0, -1, -1, 0)
     out = []
     for i in range(n):
         out.append((frms[i], tos[i]))

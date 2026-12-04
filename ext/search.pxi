@@ -1,4 +1,5 @@
 # Alpha-beta search with TT, null move, LMR, aspiration, quiescence.
+# 着法顺序：置换表、不亏的吃子、杀手、应对着、历史、亏子吃子。
 # 单线程。置换表不加锁。
 
 cdef enum:
@@ -28,6 +29,11 @@ cdef int SEARCH_GEN = 0
 cdef int TT_EPOCH = 0
 cdef int NULL_MIN_PIECES = 13
 cdef int QUIET_PRIOR[8100]
+# 吃子历史：[攻击子][落点][被吃子种类]。安静着历史仍在 Searcher.history。
+cdef int CAP_HIST[16][90][8]
+# 上一着的应对：上一着兵种与落点 → from, to。-1 表示没有。
+cdef int COUNTER_FRM[16][90]
+cdef int COUNTER_TO[16][90]
 
 
 cdef struct Searcher:
@@ -99,6 +105,7 @@ cdef void searcher_reset(Searcher* s, CBoard* b, int max_depth) noexcept nogil:
         s.killers_to[i][1] = -1
     for i in range(8100):
         s.history[i] = 0
+    clear_heuristics()
 
 
 cdef void searcher_init(Searcher* s, CBoard* b, double time_limit, int max_depth):
@@ -284,26 +291,126 @@ cdef inline void tt_store(unsigned long long key, int depth, int score, int flag
     TT_AGE[i] = TT_EPOCH
 
 
+cdef void clear_heuristics() noexcept nogil:
+    cdef int p, sq, k
+    for p in range(16):
+        for sq in range(90):
+            COUNTER_FRM[p][sq] = -1
+            COUNTER_TO[p][sq] = -1
+            for k in range(8):
+                CAP_HIST[p][sq][k] = 0
+
+
+cdef inline int hist_mix(int old, int delta) noexcept nogil:
+    """写入前衰减，避免历史分把上限 64 的安静着先验淹没。"""
+    if old > 256 or old < -256:
+        old = old / 2
+    old = old + delta
+    if old > 8000:
+        return 8000
+    if old < -8000:
+        return -8000
+    return old
+
+
+cdef void note_cutoff(Searcher* s, int depth, int ply, int frm, int to,
+                      int attacker, int victim,
+                      int* tf, int* tto, int* tatt, int* tvic, int tn) noexcept nogil:
+    """截断着加分，本节点更早试过的着法减分。吃子和安静着分开记。"""
+    cdef int bonus = depth * depth
+    cdef int i, idx, prev_p, prev_sq
+    cdef bint is_cap = victim != 0
+    if not is_cap and ply < MAX_PLY:
+        if not (s.killers_frm[ply][0] == frm and s.killers_to[ply][0] == to):
+            s.killers_frm[ply][1] = s.killers_frm[ply][0]
+            s.killers_to[ply][1] = s.killers_to[ply][0]
+            s.killers_frm[ply][0] = frm
+            s.killers_to[ply][0] = to
+    for i in range(tn):
+        if tvic[i]:
+            CAP_HIST[tatt[i] & 15][tto[i]][tvic[i] & 7] = hist_mix(
+                CAP_HIST[tatt[i] & 15][tto[i]][tvic[i] & 7], -bonus)
+        else:
+            idx = tf[i] * 90 + tto[i]
+            s.history[idx] = hist_mix(s.history[idx], -bonus)
+    if is_cap:
+        CAP_HIST[attacker & 15][to][victim & 7] = hist_mix(
+            CAP_HIST[attacker & 15][to][victim & 7], bonus)
+    else:
+        idx = frm * 90 + to
+        s.history[idx] = hist_mix(s.history[idx], bonus)
+    prev_p = 0
+    prev_sq = -1
+    if s.board.undo_len > 0 and not s.board.undo_stack[s.board.undo_len - 1].is_null:
+        prev_sq = s.board.undo_stack[s.board.undo_len - 1].to
+        if 0 <= prev_sq < 90:
+            prev_p = s.board.cells[prev_sq]
+    if prev_p:
+        COUNTER_FRM[prev_p & 15][prev_sq] = frm
+        COUNTER_TO[prev_p & 15][prev_sq] = to
+
+
 cdef void order_moves(Searcher* s, int* frms, int* tos, int n, int ply,
-                      int tt_frm, int tt_to) noexcept nogil:
+                      int tt_frm, int tt_to, int mode) noexcept nogil:
+    """mode: 0 现场区分好坏吃子（亏子且不将军的后移），1 静搜不走子测将军，
+    2 调用方已选好的吃子，3 调用方已选坏的吃子。
+    """
     cdef int scores[MAX_MOVES]
-    cdef int i, j, victim, attacker_ptype, sc, best_i, tmp
+    cdef int i, j, victim, attacker, attacker_ptype, sc, best_i, tmp, gain, ch
+    cdef int prev_p, prev_sq
+    cdef bint losing, gives
+
+    prev_p = 0
+    prev_sq = -1
+    if s.board.undo_len > 0 and not s.board.undo_stack[s.board.undo_len - 1].is_null:
+        prev_sq = s.board.undo_stack[s.board.undo_len - 1].to
+        if 0 <= prev_sq < 90:
+            prev_p = s.board.cells[prev_sq]
 
     for i in range(n):
         victim = s.board.cells[tos[i]]
         if frms[i] == tt_frm and tos[i] == tt_to and tt_frm >= 0:
             sc = 10000000
         elif victim:
-            attacker_ptype = s.board.cells[frms[i]] & 7
-            sc = (100000
-                  + PIECE_VAL[victim & 7] * 10
-                  - PIECE_VAL[attacker_ptype])
+            attacker = s.board.cells[frms[i]]
+            attacker_ptype = attacker & 7
+            sc = PIECE_VAL[victim & 7] * 10 - PIECE_VAL[attacker_ptype]
+            ch = CAP_HIST[attacker & 15][tos[i]][victim & 7]
+            if ch > 400:
+                ch = 400
+            elif ch < -400:
+                ch = -400
+            sc += ch
+            losing = False
+            if mode == 3:
+                losing = True
+            elif mode == 0 or mode == 1:
+                gain = exchange_gain(&s.board, frms[i], tos[i])
+                if gain < 0:
+                    losing = True
+                    if mode == 0:
+                        board_apply(&s.board, frms[i], tos[i])
+                        gives = in_check(&s.board, s.board.turn)
+                        board_undo(&s.board)
+                        if gives:
+                            losing = False
+            if losing:
+                sc -= 200000
+            else:
+                sc += 200000
         elif ply < MAX_PLY and frms[i] == s.killers_frm[ply][0] and tos[i] == s.killers_to[ply][0]:
             sc = 90000
         elif ply < MAX_PLY and frms[i] == s.killers_frm[ply][1] and tos[i] == s.killers_to[ply][1]:
-            sc = 89000
+            sc = 80000
+        elif (prev_p and frms[i] == COUNTER_FRM[prev_p & 15][prev_sq]
+              and tos[i] == COUNTER_TO[prev_p & 15][prev_sq]):
+            sc = 70000
         else:
             sc = s.history[frms[i] * 90 + tos[i]] + QUIET_PRIOR[frms[i] * 90 + tos[i]]
+            if sc > 60000:
+                sc = 60000
+            elif sc < -20000:
+                sc = -20000
         scores[i] = sc
 
     # selection sort descending
@@ -319,7 +426,7 @@ cdef void order_moves(Searcher* s, int* frms, int* tos, int n, int ply,
 
 
 cdef int quiesce(Searcher* s, int alpha, int beta, int ply, int qdepth) noexcept nogil:
-    cdef int stand, checked, qcap, n, i, w, victim, score
+    cdef int stand, checked, qcap, n, i, w, victim, score, gain
     cdef bint is_cap, gives
     cdef int frms[MAX_MOVES], tos[MAX_MOVES]
     s.nodes += 1
@@ -374,12 +481,19 @@ cdef int quiesce(Searcher* s, int alpha, int beta, int ply, int qdepth) noexcept
     if checked and n == 0:
         return -perp_magnitude(ply)
 
-    order_moves(s, frms, tos, n, ply, -1, -1)
+    order_moves(s, frms, tos, n, ply, -1, -1, 1)
     for i in range(n):
         if not checked:
             victim = s.board.cells[tos[i]]
-            if victim and stand + PIECE_VAL[victim & 7] + 200 < alpha:
-                continue
+            if victim:
+                gain = exchange_gain(&s.board, frms[i], tos[i])
+                # 位置分和后续吃子还有余量，交换值再留 200 才剪
+                if stand + gain + 200 < alpha:
+                    board_apply(&s.board, frms[i], tos[i])
+                    gives = in_check(&s.board, s.board.turn)
+                    board_undo(&s.board)
+                    if not gives:
+                        continue
         board_apply(&s.board, frms[i], tos[i])
         score = -quiesce(s, -beta, -alpha, ply + 1, qdepth + 1)
         board_undo(&s.board)
@@ -414,14 +528,118 @@ cdef void note_pv_reply(Searcher* s, int frm, int to, bint full_window) noexcept
     s.cont_to = ct
 
 
+cdef int visit_move(
+    Searcher* s, int depth, int beta, int ply,
+    int frm, int to, int index,
+    int tt_frm, int tt_to,
+    bint checked, bint pv_node, bint futile, int lmp_limit,
+    int* alpha_io, int* quiet_n, int* searched,
+    int* best, int* best_frm, int* best_to,
+    int* tf, int* tto, int* tatt, int* tvic, int* tn,
+) noexcept nogil:
+    """走一步。返回 0 继续，1 截断，2 超时。"""
+    cdef int alpha = alpha_io[0]
+    cdef int is_capture, attacker, victim, reduction, pen, score
+    cdef int child, full_child, room
+    cdef bint is_tt, gives_check, full_window
+
+    is_capture = 1 if s.board.cells[to] else 0
+    attacker = s.board.cells[frm]
+    victim = s.board.cells[to]
+    is_tt = tt_frm >= 0 and frm == tt_frm and to == tt_to
+    if ply > 0 and not pv_node and not checked and not is_capture and not is_tt:
+        quiet_n[0] += 1
+        if futile or (depth <= 3 and quiet_n[0] > lmp_limit):
+            board_apply(&s.board, frm, to)
+            gives_check = in_check(&s.board, s.board.turn)
+            board_undo(&s.board)
+            if not gives_check:
+                return 0
+
+    reduction = 0
+    if (not pv_node and depth >= 3 and index >= 4 and not is_capture and not checked
+            and not is_tt):
+        reduction = 2 if depth >= 6 and index >= 8 else 1
+        if reduction > depth - 1:
+            reduction = depth - 1
+
+    pen = exchange_penalty_of(&s.board, frm, to, s.root_side, checked)
+    board_apply(&s.board, frm, to)
+    gives_check = in_check(&s.board, s.board.turn)
+    # 将军加 1 层，但子节点的 ply+深度不超过本轮迭代深度。
+    room = s.max_depth - ply - 1
+    if room < 0:
+        room = 0
+    child = depth - 1 - reduction
+    full_child = depth - 1
+    if gives_check:
+        child += 1
+        full_child += 1
+    if child > room:
+        child = room
+    if full_child > room:
+        full_child = room
+    if child < 0:
+        child = 0
+    if full_child < 0:
+        full_child = 0
+
+    if searched[0] == 0:
+        full_window = True
+        score = -negamax(s, child, -beta, -alpha, ply + 1, True)
+    else:
+        full_window = False
+        score = -negamax(s, child, -alpha - 1, -alpha, ply + 1, True)
+        if score > alpha and not s.aborted and (child < full_child or score < beta):
+            full_window = True
+            score = -negamax(s, full_child, -beta, -alpha, ply + 1, True)
+    searched[0] += 1
+    if s.capture_pv and ply == 1 and not s.aborted and score > best[0]:
+        note_pv_reply(s, frm, to, full_window)
+    board_undo(&s.board)
+    if s.aborted:
+        return 2
+    if (pen and not is_perp_score(score)
+            and score < MATE_SCORE - 1000 and score > -(MATE_SCORE - 1000)):
+        score -= pen
+    if score > best[0]:
+        best[0] = score
+        best_frm[0] = frm
+        best_to[0] = to
+    if score > alpha:
+        alpha = score
+        alpha_io[0] = alpha
+        if alpha >= beta:
+            note_cutoff(s, depth, ply, frm, to, attacker, victim, tf, tto, tatt, tvic, tn[0])
+            return 1
+    else:
+        alpha_io[0] = alpha
+    if tn[0] < MAX_MOVES:
+        tf[tn[0]] = frm
+        tto[tn[0]] = to
+        tatt[tn[0]] = attacker
+        tvic[tn[0]] = victim
+        tn[0] += 1
+    return 0
+
+
 cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allow_null) noexcept nogil:
     cdef int key_depth, key_score, key_flag, tt_frm, tt_to
     cdef unsigned long long key
     cdef bint checked
-    cdef int R, alpha_orig, n, i, is_capture, reduction, score, best, best_frm, best_to, flag
-    cdef int stand, quiet_n, lmp_limit, stored, pen
-    cdef bint futile, is_tt, gives_check, pv_node, full_window
-    cdef int frms[MAX_MOVES], tos[MAX_MOVES]
+    cdef int R, alpha_orig, i, score, best, best_frm, best_to, flag
+    cdef int stand, quiet_n, lmp_limit, stored
+    cdef bint futile, pv_node, losing, gives
+    cdef int pn, nc, nq, ng, nb, legal_n, kept_n, sched, rc, gain, stop
+    cdef int searched_n, tried_n
+    cdef int color
+    cdef int pf[MAX_MOVES], pt[MAX_MOVES]
+    cdef int caps_f[MAX_MOVES], caps_t[MAX_MOVES]
+    cdef int good_f[MAX_MOVES], good_t[MAX_MOVES]
+    cdef int bad_f[MAX_MOVES], bad_t[MAX_MOVES]
+    cdef int quiet_f[MAX_MOVES], quiet_t[MAX_MOVES]
+    cdef int one_f[4], one_t[4]
+    cdef int tf[MAX_MOVES], tto[MAX_MOVES], tatt[MAX_MOVES], tvic[MAX_MOVES]
 
     s.nodes += 1
     time_check(s)
@@ -476,21 +694,33 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
         if s.aborted:
             return 0
         if score >= beta and not is_perp_score(score):
-            return score
+            # 深度较高且只是勉强超过 beta 时，用少减的正常搜索确认一次。
+            if depth >= 8 and score < beta + 100:
+                score = negamax(s, depth - R, alpha, beta, ply, False)
+                if s.aborted:
+                    return 0
+                if score >= beta and not is_perp_score(score):
+                    return score
+                if tt_frm < 0:
+                    tt_probe(key, &key_depth, &key_score, &key_flag, &tt_frm, &tt_to)
+            else:
+                return score
+
+    # 没有置换表着法时先减一层，避免在没有着法可排序时展开整层。
+    if ply > 0 and depth >= 4 and tt_frm < 0:
+        depth -= 1
 
     alpha_orig = alpha
-    n = generate_legal(&s.board, s.board.turn, True, checked, frms, tos)
-    if n == 0:
-        return -MATE_SCORE + ply
-    n = drop_perpetual_checks(&s.board, frms, tos, n, ply)
-    if n == 0:
-        return -perp_magnitude(ply)
-
-    order_moves(s, frms, tos, n, ply, tt_frm, tt_to)
     best = -INF_SCORE
     best_frm = -1
     best_to = -1
     quiet_n = 0
+    searched_n = 0
+    tried_n = 0
+    legal_n = 0
+    kept_n = 0
+    sched = 0
+    stop = 0
     # 进入时窗口宽于 1 分就是主变节点。LMP / 减层只发生在窄窗口上。
     pv_node = beta > alpha + 1
     if depth == 1:
@@ -501,62 +731,131 @@ cdef int negamax(Searcher* s, int depth, int alpha, int beta, int ply, bint allo
         lmp_limit = 18
     else:
         lmp_limit = 0
-    for i in range(n):
-        is_capture = 1 if s.board.cells[tos[i]] else 0
-        is_tt = tt_frm >= 0 and frms[i] == tt_frm and tos[i] == tt_to
-        if ply > 0 and not pv_node and not checked and not is_capture and not is_tt:
-            quiet_n += 1
-            if futile or (depth <= 3 and quiet_n > lmp_limit):
-                board_apply(&s.board, frms[i], tos[i])
-                gives_check = in_check(&s.board, s.board.turn)
-                board_undo(&s.board)
-                if not gives_check:
-                    continue
-        reduction = 0
-        if (not pv_node and depth >= 3 and i >= 4 and not is_capture and not checked
-                and not is_tt):
-            # 深度未到 6 最多减 1 层；更深时排在后面的安静着才减 2 层
-            reduction = 2 if depth >= 6 and i >= 8 else 1
-            if reduction > depth - 1:
-                reduction = depth - 1
 
-        pen = exchange_penalty_of(&s.board, frms[i], tos[i], s.root_side, checked)
-        board_apply(&s.board, frms[i], tos[i])
-        if i == 0:
-            full_window = True
-            score = -negamax(s, depth - 1 - reduction, -beta, -alpha, ply + 1, True)
-        else:
-            # 第一着之后先用窄窗口；减层或窄窗口没分出胜负再按原深度重搜
-            full_window = False
-            score = -negamax(s, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, True)
-            if score > alpha and not s.aborted and (reduction or score < beta):
-                full_window = True
-                score = -negamax(s, depth - 1, -beta, -alpha, ply + 1, True)
-        # 走子尚未撤销：这一着若是对方最佳应着，续着还在表里
-        if s.capture_pv and ply == 1 and not s.aborted and score > best:
-            note_pv_reply(s, frms[i], tos[i], full_window)
-        board_undo(&s.board)
-        if s.aborted:
-            return 0
-        if (pen and not is_perp_score(score)
-                and score < MATE_SCORE - 1000 and score > -(MATE_SCORE - 1000)):
-            score -= pen
+    color = s.board.turn
+    pn = generate_pseudo(&s.board, color, pf, pt)
+    if pn == 0:
+        return -MATE_SCORE + ply
 
-        if score > best:
-            best = score
-            best_frm = frms[i]
-            best_to = tos[i]
-        if score > alpha:
-            alpha = score
-            if alpha >= beta:
-                if not is_capture and ply < MAX_PLY:
-                    if not (s.killers_frm[ply][0] == frms[i] and s.killers_to[ply][0] == tos[i]):
-                        s.killers_frm[ply][1] = s.killers_frm[ply][0]
-                        s.killers_to[ply][1] = s.killers_to[ply][0]
-                        s.killers_frm[ply][0] = frms[i]
-                        s.killers_to[ply][0] = tos[i]
-                    s.history[frms[i] * 90 + tos[i]] += depth * depth
+    if tt_frm >= 0:
+        for i in range(pn):
+            if pf[i] == tt_frm and pt[i] == tt_to:
+                pf[i] = pf[pn - 1]
+                pt[i] = pt[pn - 1]
+                pn -= 1
+                one_f[0] = tt_frm
+                one_t[0] = tt_to
+                if filter_legal(&s.board, color, checked, one_f, one_t, 1) == 1:
+                    legal_n += 1
+                    if drop_perpetual_checks(&s.board, one_f, one_t, 1, ply) == 1:
+                        kept_n += 1
+                        rc = visit_move(
+                            s, depth, beta, ply, tt_frm, tt_to, 0,
+                            tt_frm, tt_to, checked, pv_node, futile, lmp_limit,
+                            &alpha, &quiet_n, &searched_n,
+                            &best, &best_frm, &best_to,
+                            tf, tto, tatt, tvic, &tried_n)
+                        sched = 1
+                        if rc == 2:
+                            return 0
+                        if rc == 1:
+                            stop = 1
                 break
+
+    nc = 0
+    nq = 0
+    ng = 0
+    nb = 0
+    if not stop:
+        for i in range(pn):
+            if s.board.cells[pt[i]]:
+                caps_f[nc] = pf[i]
+                caps_t[nc] = pt[i]
+                nc += 1
+            else:
+                quiet_f[nq] = pf[i]
+                quiet_t[nq] = pt[i]
+                nq += 1
+    if nc:
+        nc = filter_legal(&s.board, color, checked, caps_f, caps_t, nc)
+        legal_n += nc
+        nc = drop_perpetual_checks(&s.board, caps_f, caps_t, nc, ply)
+        kept_n += nc
+    for i in range(nc):
+        gain = exchange_gain(&s.board, caps_f[i], caps_t[i])
+        losing = gain < 0
+        if losing:
+            board_apply(&s.board, caps_f[i], caps_t[i])
+            gives = in_check(&s.board, s.board.turn)
+            board_undo(&s.board)
+            if gives:
+                losing = False
+        if losing:
+            bad_f[nb] = caps_f[i]
+            bad_t[nb] = caps_t[i]
+            nb += 1
+        else:
+            good_f[ng] = caps_f[i]
+            good_t[ng] = caps_t[i]
+            ng += 1
+
+    if not stop and ng:
+        order_moves(s, good_f, good_t, ng, ply, tt_frm, tt_to, 2)
+        for i in range(ng):
+            rc = visit_move(
+                s, depth, beta, ply, good_f[i], good_t[i], sched,
+                tt_frm, tt_to, checked, pv_node, futile, lmp_limit,
+                &alpha, &quiet_n, &searched_n,
+                &best, &best_frm, &best_to,
+                tf, tto, tatt, tvic, &tried_n)
+            sched += 1
+            if rc == 2:
+                return 0
+            if rc == 1:
+                stop = 1
+                break
+
+    if not stop and nq:
+        nq = filter_legal(&s.board, color, checked, quiet_f, quiet_t, nq)
+        legal_n += nq
+        nq = drop_perpetual_checks(&s.board, quiet_f, quiet_t, nq, ply)
+        kept_n += nq
+        if nq:
+            order_moves(s, quiet_f, quiet_t, nq, ply, tt_frm, tt_to, 0)
+            for i in range(nq):
+                rc = visit_move(
+                    s, depth, beta, ply, quiet_f[i], quiet_t[i], sched,
+                    tt_frm, tt_to, checked, pv_node, futile, lmp_limit,
+                    &alpha, &quiet_n, &searched_n,
+                    &best, &best_frm, &best_to,
+                    tf, tto, tatt, tvic, &tried_n)
+                sched += 1
+                if rc == 2:
+                    return 0
+                if rc == 1:
+                    stop = 1
+                    break
+
+    if not stop and nb:
+        order_moves(s, bad_f, bad_t, nb, ply, tt_frm, tt_to, 3)
+        for i in range(nb):
+            rc = visit_move(
+                s, depth, beta, ply, bad_f[i], bad_t[i], sched,
+                tt_frm, tt_to, checked, pv_node, futile, lmp_limit,
+                &alpha, &quiet_n, &searched_n,
+                &best, &best_frm, &best_to,
+                tf, tto, tatt, tvic, &tried_n)
+            sched += 1
+            if rc == 2:
+                return 0
+            if rc == 1:
+                stop = 1
+                break
+
+    if kept_n == 0:
+        if legal_n == 0:
+            return -MATE_SCORE + ply
+        return -perp_magnitude(ply)
 
     if best <= alpha_orig:
         flag = TT_UPPER
@@ -601,7 +900,7 @@ cdef int root_search(Searcher* s, int depth, int alpha, int beta,
         rn[0] = 1
         return 1
 
-    order_moves(s, frms, tos, n, 0, s.root_tt_frm, s.root_tt_to)
+    order_moves(s, frms, tos, n, 0, s.root_tt_frm, s.root_tt_to, 0)
     rn[0] = 0
     for i in range(n):
         prev_alpha = alpha
@@ -750,7 +1049,7 @@ cdef int extract_pv(Searcher* s, int first_frm, int first_to, int max_len, bint 
                     n = generate_legal(&scratch, scratch.turn, False, False, frms, tos)
                     saved = s.board
                     s.board = scratch
-                    order_moves(s, frms, tos, n, 0, -1, -1)
+                    order_moves(s, frms, tos, n, 0, -1, -1, 0)
                     s.board = saved
                     move_frm = -1
                     move_to = -1

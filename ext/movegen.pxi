@@ -469,6 +469,47 @@ cdef int generate_legal(CBoard* b, int color, bint checked_known, bint checked,
     return n
 
 
+cdef int filter_legal(CBoard* b, int color, bint checked,
+                      int* frms, int* tos, int n_in) noexcept nogil:
+    """就地筛掉走后被将军的着法。调用方须保证着法已经是伪合法的。"""
+    cdef int i, frm, to, tr, tc, ksq, opp, n
+    cdef int ks = b.kings[color]
+    cdef int sens[90], sens_n
+    cdef int kr, kc
+    cdef bint use_sens
+
+    if n_in <= 0:
+        return 0
+    if ks < 0:
+        return n_in
+    opp = 1 - color
+    use_sens = not checked
+    if use_sens:
+        _sensitive(b, color, ks, sens, &sens_n)
+    kr = ks // COLS
+    kc = ks % COLS
+    n = 0
+    for i in range(n_in):
+        frm = frms[i]
+        to = tos[i]
+        if use_sens and not _in_sensitive(sens, sens_n, frm):
+            tr = to // COLS
+            tc = to % COLS
+            if tr != kr and tc != kc:
+                frms[n] = frm
+                tos[n] = to
+                n += 1
+                continue
+        board_apply(b, frm, to)
+        ksq = to if frm == ks else ks
+        if not is_attacked(b, ksq, opp, True):
+            frms[n] = frm
+            tos[n] = to
+            n += 1
+        board_undo(b)
+    return n
+
+
 cdef int generate_captures(CBoard* b, int color, bint checked_known, bint checked,
                            int* frms, int* tos) noexcept nogil:
     cdef int pf[MAX_MOVES], pt[MAX_MOVES]

@@ -2335,7 +2335,7 @@ cdef void _init_tables() noexcept:
     PIECE_VAL[2] = 200
     PIECE_VAL[3] = 200
     PIECE_VAL[4] = 400
-    PIECE_VAL[5] = 1200
+    PIECE_VAL[5] = 1500
     PIECE_VAL[6] = 650
     PIECE_VAL[7] = 100
     # 深入惩罚 = 子力的 20%。上面的常量表按旧子力生成，这里按新车/炮覆盖。

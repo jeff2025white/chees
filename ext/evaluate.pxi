@@ -287,6 +287,166 @@ cdef int evaluate_board(CBoard* b) noexcept nogil:
     return score + shape_delta(b)
 
 
+cdef void _ray_recapture(CBoard* b, int sq, int by_color, int vacate,
+                         int dr, int dc, int* best) noexcept nogil:
+    """沿一条射线找对方车、炮、将。vacate 视为已经走开。"""
+    cdef int r = sq // COLS
+    cdef int c = sq % COLS
+    cdef int nr, nc, p, screens, dist
+    cdef int chariot = (by_color << 3) | CHARIOT
+    cdef int cannon = (by_color << 3) | CANNON
+    cdef int king_piece = (by_color << 3) | KING
+    screens = 0
+    dist = 0
+    nr = r + dr
+    nc = c + dc
+    while 0 <= nr < ROWS and 0 <= nc < COLS:
+        dist += 1
+        p = b.cells[nr * COLS + nc]
+        if p == EMPTY or nr * COLS + nc == vacate:
+            nr += dr
+            nc += dc
+            continue
+        if screens == 0:
+            if p == chariot and PIECE_VAL[CHARIOT] < best[0]:
+                best[0] = PIECE_VAL[CHARIOT]
+            if (p == king_piece and dist == 1
+                    and in_palace(by_color, nr, nc) and in_palace(by_color, r, c)
+                    and PIECE_VAL[KING] < best[0]):
+                best[0] = PIECE_VAL[KING]
+            screens = 1
+        else:
+            if p == cannon and PIECE_VAL[CANNON] < best[0]:
+                best[0] = PIECE_VAL[CANNON]
+            break
+        nr += dr
+        nc += dc
+
+
+cdef int cheapest_recapture(CBoard* b, int sq, int by_color, int vacate) noexcept nogil:
+    """对方吃回 sq 的最轻子力。没有攻击则返回 0。vacate 上的子视为已离开。"""
+    cdef int r = sq // COLS
+    cdef int c = sq % COLS
+    cdef int best = 999999
+    cdef int pawn = (by_color << 3) | PAWN
+    cdef int horse = (by_color << 3) | HORSE
+    cdef int advisor = (by_color << 3) | ADVISOR
+    cdef int elephant = (by_color << 3) | ELEPHANT
+    cdef int i, hr, hc, leg_r, leg_c, ar, ac, eye_r, eye_c, hdr0, hdc0
+    cdef int e_dr, e_dc, e_er, e_ec, leg
+
+    if by_color == RED:
+        if r + 1 < ROWS and (r + 1) * COLS + c != vacate and b.cells[(r + 1) * COLS + c] == pawn:
+            return PIECE_VAL[PAWN]
+        if r <= 4:
+            if c > 0 and r * COLS + c - 1 != vacate and b.cells[r * COLS + c - 1] == pawn:
+                return PIECE_VAL[PAWN]
+            if c + 1 < COLS and r * COLS + c + 1 != vacate and b.cells[r * COLS + c + 1] == pawn:
+                return PIECE_VAL[PAWN]
+    else:
+        if r - 1 >= 0 and (r - 1) * COLS + c != vacate and b.cells[(r - 1) * COLS + c] == pawn:
+            return PIECE_VAL[PAWN]
+        if r >= 5:
+            if c > 0 and r * COLS + c - 1 != vacate and b.cells[r * COLS + c - 1] == pawn:
+                return PIECE_VAL[PAWN]
+            if c + 1 < COLS and r * COLS + c + 1 != vacate and b.cells[r * COLS + c + 1] == pawn:
+                return PIECE_VAL[PAWN]
+
+    if in_palace(by_color, r, c):
+        for i in range(4):
+            ar = r + DIAG_DR[i]
+            ac = c + DIAG_DC[i]
+            if not in_palace(by_color, ar, ac):
+                continue
+            if ar * COLS + ac == vacate:
+                continue
+            if b.cells[ar * COLS + ac] == advisor and PIECE_VAL[ADVISOR] < best:
+                best = PIECE_VAL[ADVISOR]
+
+    for i in range(4):
+        if i == 0:
+            e_dr = -2; e_dc = -2; e_er = -1; e_ec = -1
+        elif i == 1:
+            e_dr = -2; e_dc = 2; e_er = -1; e_ec = 1
+        elif i == 2:
+            e_dr = 2; e_dc = -2; e_er = 1; e_ec = -1
+        else:
+            e_dr = 2; e_dc = 2; e_er = 1; e_ec = 1
+        ar = r + e_dr
+        ac = c + e_dc
+        if not in_board_rc(ar, ac):
+            continue
+        if ar * COLS + ac == vacate or b.cells[ar * COLS + ac] != elephant:
+            continue
+        if (by_color == RED and ar < 5) or (by_color == BLACK and ar > 4):
+            continue
+        eye_r = r + e_er
+        eye_c = c + e_ec
+        leg = eye_r * COLS + eye_c
+        if leg != vacate and b.cells[leg] != EMPTY:
+            continue
+        if PIECE_VAL[ELEPHANT] < best:
+            best = PIECE_VAL[ELEPHANT]
+    if best <= PIECE_VAL[ELEPHANT]:
+        return best
+
+    for i in range(8):
+        if i == 0: hdr0 = -2; hdc0 = -1
+        elif i == 1: hdr0 = -2; hdc0 = 1
+        elif i == 2: hdr0 = 2; hdc0 = -1
+        elif i == 3: hdr0 = 2; hdc0 = 1
+        elif i == 4: hdr0 = -1; hdc0 = -2
+        elif i == 5: hdr0 = 1; hdc0 = -2
+        elif i == 6: hdr0 = -1; hdc0 = 2
+        else: hdr0 = 1; hdc0 = 2
+        hr = r + hdr0
+        hc = c + hdc0
+        if hr < 0 or hr >= ROWS or hc < 0 or hc >= COLS:
+            continue
+        if hr * COLS + hc == vacate or b.cells[hr * COLS + hc] != horse:
+            continue
+        if (hdr0 if hdr0 >= 0 else -hdr0) == 2:
+            leg_r = hr - (1 if hdr0 > 0 else -1)
+            leg_c = hc
+        else:
+            leg_r = hr
+            leg_c = hc - (1 if hdc0 > 0 else -1)
+        leg = leg_r * COLS + leg_c
+        if leg != vacate and b.cells[leg] != EMPTY:
+            continue
+        if PIECE_VAL[HORSE] < best:
+            best = PIECE_VAL[HORSE]
+    if best <= PIECE_VAL[HORSE]:
+        return best
+
+    _ray_recapture(b, sq, by_color, vacate, 1, 0, &best)
+    _ray_recapture(b, sq, by_color, vacate, -1, 0, &best)
+    _ray_recapture(b, sq, by_color, vacate, 0, 1, &best)
+    _ray_recapture(b, sq, by_color, vacate, 0, -1, &best)
+    if best == 999999:
+        return 0
+    return best
+
+
+cdef int exchange_gain(CBoard* b, int frm, int to) noexcept nogil:
+    """一层交换，不走子。有对方吃回则为被吃子 − 攻击子，否则为被吃子。
+
+    只看吃完这一手后落点被谁攻击（含车炮直线、吃子走开让出的线）。
+    不再往下模拟我方反吃。
+    """
+    cdef int victim = b.cells[to]
+    cdef int attacker
+    cdef int gain, enemy
+    if not victim:
+        return 0
+    attacker = b.cells[frm]
+    gain = PIECE_VAL[victim & 7]
+    enemy = 1 - (attacker >> 3)
+    if cheapest_recapture(b, to, enemy, frm):
+        gain -= PIECE_VAL[attacker & 7]
+    return gain
+
+
 cdef inline int see_value(CBoard* b, int frm, int to) noexcept nogil:
     cdef int victim = b.cells[to]
     cdef int attacker
